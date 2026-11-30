@@ -12559,13 +12559,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
     for (int64_t nt : {1, 2, 3, 5, 8}) {
+        for (int inject : {1, 2}) {
             test_cases.emplace_back(new test_hc_mix(512, 4, 64, nt, inject));
             test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, inject));
             // Qwen4-35B-A3B: n_embd 2048, low rank 256 -> 8 Q8 blocks per up row, rpb_up 8.  That is the shape the
             // fused up+collapse path admits beside Flash-Next's 320 (r432), and its own oracle: the generic path it
             // must reproduce is hc_mix_up_silu_dot<8, 8> + collapse.
+            test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, inject));
+        }
+        // BF16 hc weights: the CUDA fused arm exists at hc_lr 320 (Flash-Next GSQ-RCO) and 256 (Qwen4-35B-A3B)
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1, GGML_TYPE_BF16));
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 0, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 0, GGML_TYPE_BF16));
+    }
+    // the BF16 band past one 8-token chunk (9..16 tokens run as chunks)
+    for (int64_t nt : {12, 16}) {
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1, GGML_TYPE_BF16));
     }
     // HC_COMBINE (the op HC_MIX's residual path feeds): the band widths, both broadcast shapes, and the
     // hc values the models use (hc=2/4/8 -- the CUDA kernel's w[] holds at most 8 streams)
@@ -12584,9 +12594,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // HC_COMBINE -> HC_MIX, whole graph (the default-on combine+norm fusion).  Both weight classes: BF16 (the
     // GSQ-RCO mixer) and Q8_0 (the UD mixer, whose separate F32-inject and Q8_0-inject layouts are different
     // kernels' consumers).  A single-op case cannot reach either fused kernel.
+    for (int64_t nt : {1, 2, 3, 5, 8}) {
         test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, nt, 1));
         test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, nt, 1, GGML_TYPE_Q8_0));
         // the low-rank-256 pair (Qwen4-35B-A3B): the same whole-graph fusion over the up path's 256 admission
+        test_cases.emplace_back(new test_hc_combine_mix(2048, 4, 256, nt, 1, GGML_TYPE_Q8_0));
+    }
     test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0));
     test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 1, 2, GGML_TYPE_Q8_0));
@@ -16446,9 +16459,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // HC_MIX at Qwen3.8-Flash-Next shapes (n_embd 2560, hc 4, low rank 320), decode + verify widths
+    for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1));
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1, GGML_TYPE_BF16));
         // Qwen4-35B-A3B's shape: n_embd 2048, low rank 256, the up+collapse admission added at r432
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1));
+    }
+
+    // HC_COMBINE at the same shapes, broadcast (decode) and per-token (verify) block_out/inject
     for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
         test_cases.emplace_back(new test_hc_combine(2560, 4, nt, false));
         test_cases.emplace_back(new test_hc_combine(2560, 4, nt, true));
