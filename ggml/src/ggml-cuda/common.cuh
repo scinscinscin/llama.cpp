@@ -2036,6 +2036,9 @@ struct ggml_backend_cuda_context {
     // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
     // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
     // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
+    const ggml_tensor * mwr_fold_wscale  = nullptr;
+    bool                mwr_fold_wscale_per_expert = false;
+    const ggml_tensor * mwr_fold_ids     = nullptr;
     int                 mwr_fold_idx     = -1;
     const ggml_cgraph * mwr_fold_graph   = nullptr;
     // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
@@ -3071,6 +3074,10 @@ struct ggml_cuda_mm_fusion_args_device {
     float * red_dst = nullptr;
     const float * red_w = nullptr;
     const float * red_scale = nullptr;
+    const float * red_wscale = nullptr;
+    const int32_t * red_ids = nullptr;
+    uint32_t red_ids_stride = 1;
+    bool red_wscale_per_expert = false;
     int * red_cnt = nullptr;
     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
     bool red_contract = false;
