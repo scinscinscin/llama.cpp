@@ -28,7 +28,13 @@ void ggml_cuda_op_ssm_gate_beta(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
     const ggml_tensor * dt, const ggml_tensor * ssm_a,
-    ggml_tensor * dst_gate, ggml_tensor * dst_beta);
+    ggml_tensor * dst_gate, ggml_tensor * dst_beta,
+    int64_t m_rows = 0);   // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
+
+// The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
+int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+// structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
+bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
 
 void ggml_cuda_op_ssm_conv_l2_gatebeta(
     ggml_backend_cuda_context & ctx,

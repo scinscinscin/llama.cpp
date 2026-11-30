@@ -2051,10 +2051,13 @@ struct ggml_backend_cuda_context {
     const ggml_cgraph * mwr_done_graph   = nullptr;
     int                 mwr_done_idx     = -1;
     // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
+    // qk_pend_i of qk_pend_graph, the K chain at qk_pend_j
     const ggml_cgraph * qk_pend_graph = nullptr;
     int                 qk_pend_i     = -1;
     int                 qk_pend_j     = -1;
     // gemma4's plain V norm between the two chains, folded into the pair's V row write (ggml_cuda_qk_pair_vnorm_ok)
+    const ggml_tensor * qk_pend_vnorm = nullptr;
+    // (expert slot, 32-row group) counters of the fused MoE gate/up -> Q8_1 publish (mul_mat_vec_q_moe); self-resetting
     int * moe_red_counters() {
         if (moe_red_cnt == nullptr) {
             CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
@@ -3138,6 +3141,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const float * gb_dt = nullptr;
     const float * gb_a = nullptr;
     int gb_nrows = 0;
+    // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+    int gb_beta_sig = 0;
     // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
     int gdn_gate_seg = -1;
     int gdn_beta_seg = -1;
