@@ -464,6 +464,13 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_context * mctx;
+};
+
 class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_k_dsa(
@@ -1169,6 +1176,7 @@ struct llm_graph_context {
 
     llm_graph_result * res;
 
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1378,6 +1386,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

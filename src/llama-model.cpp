@@ -1939,6 +1939,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
+
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
@@ -1961,6 +1962,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(n_layer_all);
+
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2057,6 +2059,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+                }
+            }
                 }
             }
         } else {
@@ -2160,6 +2164,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
 
     return true;
 }
@@ -2623,6 +2628,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
     return ret;
 }
 
+    // issue #164: the per-device slice of a host expert table is not the table divided by the device count
+    // -- the meta split is granularity-rounded and came out 180 MiB / 270 MiB on a 450 MiB table with two
+    // devices.  Ask the split-state callback (the same one the meta backend uses for the staging copies)
+    // and the shared size rule, so this and the staging always agree.
+}
+
 uint64_t llama_model::n_elements() const {
     return pimpl->n_elements;
 }
@@ -3009,6 +3020,8 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     }
 
     return layers[il].rope_short;
+}
+
 }
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
@@ -3709,6 +3722,8 @@ int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
 }
 
+}
+
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
@@ -3748,6 +3763,8 @@ int32_t llama_model_n_swa(const llama_model * model) {
         return 0;
     }
     return model->hparams.n_swa;
+}
+
 }
 
 
@@ -4145,6 +4162,8 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

@@ -139,6 +139,7 @@ static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t
 //================================== k-quants
 
 template<typename dst_t>
+template<typename dst_t>
 static __global__ void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
 
@@ -273,6 +274,8 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * 
         const bool need_check = true;
         dequantize_block_q8_0_f16<need_check><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k);
     }
+}
+
 }
 
 template<typename dst_t>

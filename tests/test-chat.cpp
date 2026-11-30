@@ -2903,6 +2903,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         }
     }
 
+    }
+
     {
         // Ministral-3-14B-Reasoning-2512
         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
@@ -8468,6 +8470,7 @@ static void test_template_generation_prompt() {
         assert_ends_with(params.prompt.str(), expected_generation_prompt);
     };
 
+    {
     {
         auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
