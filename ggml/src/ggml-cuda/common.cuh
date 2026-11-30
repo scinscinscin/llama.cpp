@@ -1607,13 +1607,25 @@ void     ggml_cuda_graph_mem_freed(int device);
 //               KV layer (the §2.2 protocol).
 //   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
 //               RE-JOINED, and the last fill's reader is the next step.
+struct ggml_backend_cuda_context;
+bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
+        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage);
+void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx);
+bool ggml_cuda_kv_stage_graphs_declined();
+void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx);
+void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx);
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // wip/slab-transient-absorption (step 2b): the "pinned / never wide" escape hatch.  While the slab's
+    // wide (prefill) band is armed, a large pool allocation is served from it instead of the pool; the band
     // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
+    // must outlive one graph -- the MMB activation cache/slots, the allreduce BF16 scratch -- must opt out
+    // or it would be a use-after-free.  Returns the PREVIOUS state so a guard can restore it.
     virtual bool set_wide_routing(bool /*on*/) { return true; }
 };
 
