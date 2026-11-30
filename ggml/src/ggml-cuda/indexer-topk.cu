@@ -139,6 +139,8 @@ static __global__ void indexer_topk_radix_histogram(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -208,6 +210,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -227,6 +231,7 @@ static __global__ void indexer_topk_radix_select(
     for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
         count = 0;
         for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+            const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
             count += block_histograms[offset + i];
         }
         histogram[i] = count;
@@ -271,6 +276,9 @@ static __global__ void indexer_topk_hist_accum(
     const int row = idx / blocks_per_row;
     const int bin = threadIdx.x;
     const int sel = (int) ((states[row].prefix >> shift) & (NBINS - 1));
+    const int * hist = block_histograms + (size_t) idx * NBINS;
+
+    // coalesced read of the block's bins, summed with a warp shuffle reduction
     const int v = (bin > sel) ? hist[bin] : 0;
     __shared__ int warpsum[NBINS / 32];
     int s = v;
@@ -358,6 +366,7 @@ static __global__ void indexer_topk_write_blocks(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -493,6 +502,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
     const int B0    = col0 / r;
     const int B1    = (col1 + r - 1) / r;
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + hb];
     const int e_base_b = e_base[row*blocks_per_row + hb];
     const int rank = states[row].rank;
@@ -664,6 +674,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -794,6 +805,8 @@ static __global__ void indexer_topk_histogram_pass1(
     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
     const int nskv = s*n_kv;
+    int * row_wvis = wvis + (size_t) row * n_blocks;
+
     if (reg != nullptr && reg->ok) {
         // regular layout - per block (see indexer_topk_regular_check); wvis is not written,
         // the block passes derive w analytically the same way
@@ -818,6 +831,7 @@ static __global__ void indexer_topk_histogram_pass1(
             atomicAdd(&histogram[(key_inf >> shift) & (NBINS - 1)], inv);
         }
         __syncthreads();
+        const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
         block_histograms[off + tid] = histogram[tid];
         return;
     }
@@ -884,6 +898,7 @@ static __global__ void indexer_topk_histogram_pass1(
         atomicAdd(&histogram[inf_bin], inf_pending);
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -918,6 +933,8 @@ static __global__ void indexer_topk_histogram_blocks(
     const indexer_topk_radix_state state = states[row];
     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
     const int nsblk = s*n_blocks;
+    const int * row_wvis = wvis + (size_t) row * n_blocks;
+
     const int B0 = hb * bchunk;
     const int B1 = min(B0 + bchunk, n_blocks);
     int mysum = 0;
@@ -961,6 +978,7 @@ static __global__ void indexer_topk_histogram_blocks(
         }
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -978,6 +996,11 @@ static void indexer_topk_radix_cuda(
     const int blocks_per_row = std::min((ncols + 1023) / 1024, 8);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * g_cnt  = gc_alloc.get();
@@ -986,6 +1009,8 @@ static void indexer_topk_radix_cuda(
     int * e_base = eb_alloc.get();
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
+
     const dim3 row_grid(blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
         if (grouped) {
@@ -1040,6 +1065,9 @@ static __global__ void indexer_topk_count_cells_grouped(
         int ncols, int n_tps, int n_blocks, int n_kv,
         int blocks_per_row, int chunk, const indexer_topk_reg * __restrict__ reg) {
     constexpr int BLOCK_SIZE = 256;
+    if (reg != nullptr && reg->ok) {
+        return;   // block b's cells are [b*r, b*r+r), so the hist_accum counts already follow the gather ranges
+    }
     const int row = blockIdx.x / blocks_per_row;
     const int b   = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
@@ -1121,6 +1149,12 @@ static void indexer_topk_radix_cuda_blocks(
     const int n_cells = std::min(n_kv, n_blocks*r);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> wvis_alloc(pool, (size_t) nrows * n_blocks);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * wvis = wvis_alloc.get();
@@ -1145,6 +1179,10 @@ static void indexer_topk_radix_cuda_blocks(
     }
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(wvis,  0, (size_t) nrows * n_blocks * sizeof(int), stream);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
+
+    const dim3 row_grid((size_t) blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
         if (shift == 32 - RADIX_BITS) {
             indexer_topk_histogram_pass1<BLOCK_SIZE, RADIX_BITS, 4>

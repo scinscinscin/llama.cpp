@@ -34,10 +34,15 @@ static bool gdn_conv_enabled() {
 }
 
 // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
+static __global__ void gdn_concat_tail(const float * __restrict__ state, const float * __restrict__ x, float * __restrict__ out,
+                                       const int C, const int T, const int tail_from, const int row_stride, const int64_t xs) {
     const int ncols = T + 3 - tail_from;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) C * ncols) return;
     const int c = (int) (idx / ncols), j = tail_from + (int) (idx % ncols);
+    out[(size_t) c * row_stride + j] = (j < 3) ? state[c * 3 + j] : x[(size_t) (j - 3) * xs + c];
+}
+
 struct gdn_conv_snap_args {
     float * dst[ggml_cuda_gdn_conv_match::SNAP_MAX];
     int     col[ggml_cuda_gdn_conv_match::SNAP_MAX];
@@ -58,7 +63,9 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
 // `state` is NOT __restrict__: a snapshot destination may be the state row itself (gdn_conv_dst_is_state), and this thread
 // reads its three taps out of `state` before the snapshot writes below may land on them.  The reads are ordered ahead of
 // the writes inside one thread, but __restrict__ licenses the compiler to sink the loads past the stores.
+static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * state, const float * __restrict__ x,
         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+        const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
     const int t0 = blockIdx.y * TT;
     if (c >= C) return;
@@ -75,20 +82,30 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
     }
     const auto st = [&](int jp) { return jp == 0 ? sr[0] : (jp == 1 ? sr[1] : sr[2]); };
     // the snapshot CPYs: dst[c*3 + j] = concat[c][col + j], read straight from state / x
+    if (blockIdx.y == 0) {
+        for (int s = 0; s < snap.n; ++s) {
 #pragma unroll
+            for (int j = 0; j < 3; ++j) {
                 const int jp = snap.col[s] + j;
+                snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c];
+            }
+        }
+    }
     float wr[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
     float xw[4];
 #pragma unroll
+    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c]; }
     const float b = 0.0f;
     const int tend = min(T, t0 + TT);
+    for (int t = t0; t < tend; ++t) {
         float sumf = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumf += xw[j] * wr[j];
         sumf += b;
         const float yv = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        y[(size_t) t * C + c] = yv;
         if constexpr (fuse_norm) {
             // rms_norm_scale_pair_f32<256> on a 128-column row: thread col holds 0 + x*x (threads 128..255 hold 0), the
             // warp butterfly, then warp 0 butterflies the 8 warp sums (warps 4..7 are 0, lanes 8..31 the 0 sentinel).
@@ -112,16 +129,26 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
                 val = lane < 128/WARP_SIZE ? s_w[half*(128/WARP_SIZE) + lane] : 0.0f;
             }
             val = warp_reduce_sum(val);
+            if (qk) {
                 const float mean  = val / 128;
                 const float scale = rsqrtf(mean + norm.eps);
                 const int   is_k  = c >= norm.nk*128;
                 const int   h     = c / 128 - is_k*norm.nk;
                 float * dst = is_k ? norm.dst1 : norm.dst0;
+                dst[((size_t) t*norm.nk + h)*128 + c % 128] = norm.scale_out * (scale * yv);
+            }
             __syncthreads();
         }
         xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
+        const int jp = t + 4; xw[3] = (jp < 3) ? st(jp) : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c] : 0.0f);
+    }
+}
+
+// byte span of a (possibly strided) tensor
 static void gdn_conv_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
     lo = (uintptr_t) t->data;
+    size_t last = 0;
+    for (int k = 0; k < 4; ++k) last += (size_t) (t->ne[k] - 1) * t->nb[k];
     hi = lo + last + ggml_type_size(t->type);
 }
 
@@ -206,6 +233,10 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     if (tr->op != GGML_OP_TRANSPOSE || !tr->view_src) return false;
     // x is the transposed tensor: a whole [C, T] tensor, or a row view at offset 0 of a wider projection (a merged
     // qkv + z GEMV, whose rows are qkv then z: Qwen4-35B-A3B).  The kernels read x with its row stride.
+    const ggml_tensor * x = tr->src[0];
+    if (!x || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||
+            x->nb[1] < (size_t) x->ne[0]*sizeof(float) || x->ne[2] != 1 || x->ne[3] != 1) return false;
+    if (x->view_src != nullptr && (x->view_offs != 0 || x->view_src->type != GGML_TYPE_F32)) return false;
     const int64_t C = x->ne[0], T = x->ne[1];
     if (st->ne[0] != 3 || st->ne[1] != C || st->ne[2] != 1 || st->ne[3] != 1 || !ggml_is_contiguous(st)) return false;
     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
@@ -222,6 +253,13 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     // (build_conv_state_replay) builds the window as CONT(TRANSPOSE(GET_ROWS(history, rep_cols))), a contiguous [3, C] state,
     // and stores its committed columns from the window and x directly, so nothing else reads the CONCAT.
     // GGML_CUDA_GDN_CONV_REPLAY=0: the replay form keeps the unfused chain.
+    static const bool conv_replay = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_REPLAY"); return e == nullptr || atoi(e) != 0; }();
+    if (i + 1 >= cgraph->n_nodes) return false;
+    const ggml_tensor * nx = cgraph->nodes[i + 1];
+    const bool tail_view = nx->op == GGML_OP_VIEW && nx->view_src == cc;
+    const bool replay_conv = conv_replay && nx->op == GGML_OP_SSM_CONV && nx->src[0] == cc &&
+                             ggml_node_get_use_count(cgraph, i) == 1 && !(cc->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (!tail_view && !replay_conv) return false;
     int64_t tail_from = T + 3; int conv = -1;
     for (int n = i + 1; n < cgraph->n_nodes && n < i + 64; ++n) {
         const ggml_tensor * t = cgraph->nodes[n];
@@ -278,6 +316,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     if (su->op != GGML_OP_UNARY || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU || su->src[0] != cv || su->type != GGML_TYPE_F32 || !ggml_is_contiguous(su)) return false;
     for (int n = conv + 2; n < cgraph->n_nodes; ++n) { const ggml_tensor * t = cgraph->nodes[n];
         for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == cv || t->src[s]->view_src == cv) return false; }
+    m.concat_idx = i; m.conv_idx = conv; m.x = x; m.x_root = x->view_src ? x->view_src : x; m.xs = (int64_t) (x->nb[1] / sizeof(float)); m.state = st; m.concat = cc; m.w = w; m.conv_out = cgraph->nodes[conv + 1];
     m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
     m.n_snap = n_snap;
     m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m, live);
@@ -334,6 +373,8 @@ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_c
     const int ncols = (int) (m.T + 3 - m.tail_from);
     if (ncols <= 0) return;
     const int64_t n = m.C * ncols;
+    gdn_concat_tail<<<(unsigned) ((n + 255) / 256), 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+        (float *) m.concat->data, (int) m.C, (int) m.T, (int) m.tail_from, (int) (m.concat->nb[1] / sizeof(float)), m.xs);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -363,6 +404,13 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
             state_row = root->src[0]->nb[1] / sizeof(float);
         }
     }
+    if (norm) {
+        gdn_conv_direct_kernel<true, TT, true><<<grid, 256, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+            (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, *norm, state_ids, state_row, m.xs);
+    } else {
+        gdn_conv_direct_kernel<true, TT><<<grid, 256, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+            (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, gdn_conv_norm_args{}, state_ids, state_row, m.xs);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -381,6 +429,8 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
             sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc)) return false;
     const ggml_tensor * v = rn->src[0];
     if (!v || v->op != GGML_OP_VIEW || v->view_src != m.conv_out || v->type != GGML_TYPE_F32) return false;
+    if (v->ne[0] != 128 || v->ne[1] != nk || v->ne[2] != m.T || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
+            v->nb[1] != 128*sizeof(float) || v->nb[2] != (size_t) m.C*sizeof(float) || v->view_offs != (size_t) ch0*sizeof(float)) return false;
     if (sc->ne[0] != 128 || sc->ne[1] != nk || sc->ne[2] != m.T || sc->ne[3] != 1) return false;
     float bias;
     memcpy(&eps,   rn->op_params, sizeof(float));
@@ -487,6 +537,16 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
     if (node->op == GGML_OP_CONCAT && ggml_cuda_gdn_conv_match_at_concat(cgraph, i, gm)) {
         // the rs_replay form: the SSM_CONV is the very next node, so the CONCAT cannot be skipped on its own (the count
         // returned here is the number of nodes skipped AFTER this one) -- the direct conv runs here, as at the SSM_CONV
+        if (gm.conv_idx == i + 1) {
+            gdn_conv_norm_args na;
+            const int last = gdn_conv_norm_match(cgraph, gm, na, &ctx);
+            if (last > 0) {
+                ggml_cuda_gdn_conv_direct(ctx, gm, &na);
+                return last - i;
+            }
+            ggml_cuda_gdn_conv_direct(ctx, gm);
+            return 2; // the SSM_CONV and its SILU
+        }
         if (!gm.snap) {
             ggml_cuda_gdn_conv_write_tail(ctx, gm);
         }

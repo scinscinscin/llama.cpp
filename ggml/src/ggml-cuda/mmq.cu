@@ -320,6 +320,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     if (ids == nullptr) {
         // dense pair (e.g. shared-expert up+gate): one quantize of the shared activation
+        size_t nbytes_src1_q8_1 = ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
         int J_best_i[2]        = {0, 0};
         int nthreads_best_i[2] = {0, 0};
         for (int i = 0; i < 2; ++i) {
@@ -331,6 +332,8 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 /*has_ids=*/false, /*nchannels_y=*/1, /*ncols_dst=*/ne11, /*has_gate=*/false,
                 J_best_i[i], nthreads_best_i[i]);
             GGML_ASSERT(J_best_i[i] > 0);
+            const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
+            const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
             nbytes_src1_q8_1 = std::max(nbytes_src1_q8_1,
                 ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + pad);
         }
@@ -346,6 +349,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         for (int i = 0; i < 2; ++i) {
             const ggml_tensor * src0_i = src0s[i];
             ggml_tensor * dst_i = dsts[i];
+            const size_t ts_src0 = ggml_type_size(src0_i->type);
             const int64_t s01 = src0_i->nb[1] / ts_src0;
             const int64_t s02 = src0_i->nb[2] / ts_src0;
             const int64_t s03 = src0_i->nb[3] / ts_src0;
@@ -391,6 +395,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), src0s[0]->ne[2] + 1);
 
+    size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
     int J_best_i[2]        = {0, 0};
     int nthreads_best_i[2] = {0, 0};
     for (int i = 0; i < 2; ++i) {
@@ -405,6 +410,8 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             /*has_ids=*/true, /*nchannels_y=*/src0_i->ne[2], /*ncols_dst=*/ne_get_rows, /*has_gate=*/false,
             J_best_i[i], nthreads_best_i[i]);
         GGML_ASSERT(J_best_i[i] > 0);
+        const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
+        const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
         nbytes_src1_q8_1 = std::max(nbytes_src1_q8_1,
             ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + pad);
     }
@@ -454,6 +461,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     for (int i = 0; i < 2; ++i) {
         const ggml_tensor * src0_i = src0s[i];
         ggml_tensor * dst_i = dsts[i];
+        const size_t ts_src0 = ggml_type_size(src0_i->type);
         const int64_t s01 = src0_i->nb[1] / ts_src0;
         const int64_t s02 = src0_i->nb[2] / ts_src0;
         const int64_t s03 = src0_i->nb[3] / ts_src0;

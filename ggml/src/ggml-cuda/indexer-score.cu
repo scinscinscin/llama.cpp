@@ -1,7 +1,9 @@
 // Fused indexer block-pool -> rms-norm -> rope -> score for the qwen4exp QSA
+// sparse-attention decode path (ONE kernel replaces ~12 per-op kernels/layer).
 //
 // Replaces the per-op chain, replicating its F32 arithmetic EXACTLY so the output
 // (the per-block score vector consumed by ggml_indexer_top_k) is byte-identical:
+//   members  = get_rows(K, blk_cells)                       (half->f32 upcast gather)
 //   pooled   = (sum over r block members in order) * (1/r)
 //   normed   = rms_norm(pooled, W, eps)                     (256-thread block reduce)
 //   rot      = rope_multi(normed, blk_pos, ...)             (IMROPE half-pair rotate)
@@ -17,6 +19,7 @@
 // op_params : 0=r(i32) 1=n_dims(i32) 2=mode(i32) 3=n_ctx_orig(i32)
 //             4=freq_base(f32) 5=freq_scale(f32) 6=ext_factor(f32) 7=attn_factor(f32)
 //             8=beta_fast(f32) 9=beta_slow(f32) 10..13=sections(i32 x4) 14=eps(f32)
+// dst      : [n_blocks, n_tps, n_stream] F32 (per-op path's post-bias score)
 //            row r0 = b + s*n_blocks.
 
 #include "indexer-score.cuh"
@@ -343,6 +346,7 @@ static void ggml_cuda_indexer_score_impl(ggml_backend_cuda_context & ctx, ggml_t
     GGML_ASSERT(r > 0);
     GGML_ASSERT(n_dims <= idx_dim && n_dims % 2 == 0);
     GGML_ASSERT(B->ne[0] == dst->ne[0]);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);        // fused path targets the IMROPE model
     GGML_ASSERT(n_idx_h <= 8);                         // the mmvf F32 oracle's bound
 
     const int64_t n_cells = BLK->ne[0];
@@ -378,6 +382,7 @@ static void ggml_cuda_indexer_score_impl(ggml_backend_cuda_context & ctx, ggml_t
     cudaStream_t stream = ctx.stream();
     qsa_score_log(0, "fused-score", dst, ktype, P != nullptr ? "derived-cache" : "full-read");
     const dim3 blocks_num(nrows);
+    const size_t smem = (idx_dim + 32 + 32) * sizeof(float);
     const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(IDX_SCORE_BLOCK, 1, 1), smem, stream};
     ggml_cuda_kernel_launch(indexer_score_kernel, launch_params,
         (const char *) K->data, (const int *) BLK->data, (const int32_t *) POS->data,
@@ -578,6 +583,7 @@ static void ggml_cuda_indexer_fill_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(idx_dim < 1024);                       // 256-thread norm block
     GGML_ASSERT(r > 0);
     GGML_ASSERT(n_dims <= idx_dim && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);        // fused rope path targets the IMROPE model
     GGML_ASSERT(RNG->type == GGML_TYPE_I32 && RNG->ne[0] == 2 * n_stream);
 
     const int64_t n_cells = BLK->ne[0];
@@ -606,6 +612,7 @@ static void ggml_cuda_indexer_fill_impl(ggml_backend_cuda_context & ctx, ggml_te
     // a post-prefill backfill strides through the whole range with the same capped grid
     const int grid = std::min(nrows, 512);
     const dim3 blocks_num(grid);
+    const size_t smem = (idx_dim + 32) * sizeof(float);
     const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(IDX_SCORE_BLOCK, 1, 1), smem, stream};
     ggml_cuda_kernel_launch(indexer_fill_kernel, launch_params,
         (const char *) K->data, (const int *) BLK->data, (const int32_t *) POS->data,
@@ -687,9 +694,12 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
     if (H < 2 || H > 32 || nb < 64 || nt * ns < 64 || j + 1 >= g->n_nodes) {
         return 0;
     }
+    auto is_slice = [&](const ggml_tensor * v, int64_t h) {
         return v->op == GGML_OP_VIEW && v->view_src == relu && v->type == GGML_TYPE_F32 &&
                v->ne[0] == nb && v->ne[1] == nt && v->ne[2] == ns && v->ne[3] == 1 &&
                v->nb[0] == sizeof(float) && v->nb[1] == sc->nb[2] && v->nb[2] == sc->nb[3] &&
+               v->view_offs == (size_t) h * sc->nb[1];
+    };
     const ggml_tensor * cont = g->nodes[j + 1];
     if (!is_slice(g->nodes[j], 0) || cont->op != GGML_OP_CONT || cont->src[0] != g->nodes[j]) {
         return 0;

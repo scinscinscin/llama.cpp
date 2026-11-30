@@ -1780,6 +1780,8 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
     if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
         GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
                 __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+        GGML_LOG_WARN("%s: ctx %p: requested object type %d size %zu, mem_size = %zu, n_objects = %d, used = %zu\n",
+                __func__, (void *) ctx, (int) type, size, ctx->mem_size, ctx->n_objects, cur_end);
 #ifndef NDEBUG
         GGML_ABORT("not enough space in the context's memory pool");
 #endif
@@ -2113,6 +2115,8 @@ struct ggml_tensor * ggml_dup_inplace(
         struct ggml_tensor  * a) {
     return ggml_dup_impl(ctx, a, true);
 }
+
+// ggml_all_gather
 
 struct ggml_tensor * ggml_all_gather(
         struct ggml_context * ctx,
@@ -6151,6 +6155,7 @@ struct ggml_tensor * ggml_indexer_score(
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(q->ne[0] == k->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(bias->ne[0] == blk_cells->ne[0] / r);
     GGML_ASSERT(q->ne[1] <= 8);                   // mmvf F32 oracle bound
@@ -6230,6 +6235,7 @@ struct ggml_tensor * ggml_indexer_fill(
     GGML_ASSERT(blk_cells->ne[0] % r == 0);
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(rng->ne[0] == 2 * k->ne[2]);      // [from_s..., lim_s...]
     GGML_ASSERT(pool->ne[0] == k->ne[0] && pool->ne[2] == k->ne[2]);

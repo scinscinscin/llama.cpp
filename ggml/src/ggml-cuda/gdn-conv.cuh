@@ -2,6 +2,10 @@
 #include "common.cuh"
 struct ggml_cuda_gdn_conv_match {
     int concat_idx = -1, conv_idx = -1;   // node indices
+    const ggml_tensor * x = nullptr;      // [C, T] F32, rows xs floats apart: the transposed tensor, or a row view of a wider
+                                          // projection (a merged qkv + z GEMV: Qwen4-35B-A3B)
+    const ggml_tensor * x_root = nullptr; // the tensor that owns x's memory (x itself when x is no view): the alloc deps hold it
+    int64_t xs = 0;                       // x row stride in floats (C when contiguous)
     const ggml_tensor * state = nullptr;  // [3, C] F32 contiguous
     const ggml_tensor * concat = nullptr; // [T+3, C] F32
     const ggml_tensor * w = nullptr;

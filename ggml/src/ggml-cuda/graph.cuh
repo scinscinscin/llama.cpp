@@ -76,6 +76,7 @@ struct ggml_cuda_graph {
     struct src_properties {
         const void * data;
         int64_t      ne[GGML_MAX_DIMS];
+        size_t       nb[GGML_MAX_DIMS];
     };
     std::vector<ggml_tensor>    prop_nodes;
     std::vector<uint32_t>       prop_src_off;

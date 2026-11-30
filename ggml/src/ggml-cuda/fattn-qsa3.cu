@@ -76,6 +76,7 @@ static __device__ __forceinline__ v8f qsa3_wmma_f16(const qsa3_frag_t a, const q
 // rank-sort it into srow[q] and set sflag[q]. Sentinel 0x7FFFFFFF for invalid (-1 / >= nk) entries.
 #define QSA3_SENT 0x7FFFFFFF
 __global__ __launch_bounds__(256) void qsa3_rows_kernel(
+        const int * __restrict__ ids, const size_t i1, const int ns, const int nk, const int bitmap_words,
         int * __restrict__ srow, int * __restrict__ sflag) {
     extern __shared__ int ent[];   // [ns] normalized keys (the sortedness check and the fallback sort)
     // Bitmap path (only when bitmap_words > 0, see the launcher): a nk-bit cell presence map plus the
@@ -85,12 +86,14 @@ __global__ __launch_bounds__(256) void qsa3_rows_kernel(
     __shared__ int unsorted;
     __shared__ int nvalid;
     const int q = blockIdx.x, tid = threadIdx.x;
+    const int * row = reinterpret_cast<const int *>(reinterpret_cast<const char *>(ids) + (size_t) q * i1);
     for (int j = tid; j < ns; j += 256) { const int key = row[j]; ent[j] = (key >= 0 && key < nk) ? key : QSA3_SENT; }
     if (tid == 0) { unsorted = 0; }
     __syncthreads();
     for (int j = tid; j + 1 < ns; j += 256) { if (ent[j] > ent[j+1]) { unsorted = 1; } }
     __syncthreads();
     if (unsorted) {
+        int * dst = srow + (size_t) q * ns;
         if (bitmap_words > 0) {
             // The row is the indexer's top-k selection, i.e. a SET of cell ids, so a presence bitmap
             // enumerates it in ascending order - exactly the order the rank sort produces - for
@@ -158,6 +161,7 @@ static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, c
     return cv >= 0 && cv <= qv;
 }
 __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
+        const int * __restrict__ ids, const size_t i1, const int n_q, const int ns, const int nk,
         const int * __restrict__ srow, const int * __restrict__ sflag,
         const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
         uint16_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
@@ -177,6 +181,7 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
         int * dst = rows_s + qi * ns;
         if (q < n_q) {
             const bool rw = sflag[q] == 0;
+            const int * src = rw ? reinterpret_cast<const int *>(reinterpret_cast<const char *>(ids) + (size_t) q * i1) : srow + (size_t) q * ns;
             for (int j = lane; j < ns; j += QSA3_MERGE_LANES) { dst[j] = qsa3_get(src, j, nk, rw); }
         } else {
             for (int j = lane; j < ns; j += QSA3_MERGE_LANES) { dst[j] = QSA3_SENT; }
@@ -196,6 +201,7 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
     for (int qi = 0; qi < QSA3_G; ++qi) {
         if (cnt[qi] > 0) { kmax = max(kmax, qsa3_get(rp[qi], cnt[qi] - 1, nk, raw[qi])); if (ref < 0) { ref = qi; } }
     }
+    uint16_t * ob = ublk + (size_t) g * cap, * om = umask + (size_t) g * cap;
     if (kmax < 0) { if (lane == 0) { ucount[g] = 0; } return; }
     // lane range [lo, hi) in key space, block aligned, from the reference row's quantiles
     const int rc = cnt[ref];
@@ -299,6 +305,8 @@ __global__ __launch_bounds__(256) void qsa3_pack_keys_kernel(
     const int r  = t >> 6;
     const int qq = r % q;                     // n >> 2
     const int h  = r / q;
+    const uint16_t * s = nat + (size_t) 16 * j + (size_t) 256 * h + (size_t) 256 * H * (4 * qq + n0);
+    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
     *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(s);
     *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(s + 8);
 }
@@ -313,12 +321,17 @@ __global__ __launch_bounds__(256) void qsa3_pack_values_kernel(
     const int r  = t >> 8;
     const int qq = r % q;
     const int h  = r / q;
+    const uint16_t * s = nat + d + (size_t) 256 * h + (size_t) 256 * H * (4 * qq);
+    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
+    const size_t ks = (size_t) 256 * H;
     uint16_t v[4];
 #pragma unroll
+    for (int k = 0; k < 4; ++k) { v[k] = s[(size_t) k * ks]; }
     *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
 }
 
 struct qsa3_layout {
+    size_t q1, q2, o1, o2, m1;
     int nk, n_q, gqa, cap;
     float scale;
 };
@@ -335,6 +348,11 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     __shared__ float  alpha_s[48];
     __shared__ float  l_s[48];
 
+    const size_t nblk = (size_t) s.nk / 4;
+    const uint16_t * pkg = pk + (size_t) kvh * nblk * 1024;
+    const uint16_t * pvg = pv + (size_t) kvh * nblk * 1024;
+    const uint16_t * gblk = ublk + (size_t) g * s.cap;
+    const uint16_t * gmsk = umask + (size_t) g * s.cap;
     const int nchunks = ucount[g] >> 2;
 
     qsa3_frag_t qf[3][2];
@@ -347,6 +365,9 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             const int qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
             const int query = QSA3_G * g + qi;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (query < s.n_q) {
+                v = *reinterpret_cast<const float4 *>(reinterpret_cast<const char *>(q) + (size_t) query * s.q1 + (size_t) (kvh * s.gqa + h) * s.q2 + (size_t) (32*w + dq) * 4);
+            }
             const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) v.x * hs), h1 = __builtin_bit_cast(uint16_t, (_Float16) v.y * hs);
             const uint16_t h2 = __builtin_bit_cast(uint16_t, (_Float16) v.z * hs), h3 = __builtin_bit_cast(uint16_t, (_Float16) v.w * hs);
             *reinterpret_cast<uint2 *>(stage + row * 32 + dq) = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
@@ -381,6 +402,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     };
     auto load_k = [&](const uint32_t b01, const uint32_t b23, qsa3_frag_t * kf) {
         const int kb = blk_of(b01, b23, r >> 2);
+        const uint16_t * krow = pkg + (size_t) kb * 1024 + (r & 3) * 16 + w * 128;
 #pragma unroll
         for (int t = 0; t < 2; ++t) { kf[t] = qsa3_frag_row(krow + t*64, hi); }
     };
@@ -406,8 +428,14 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
                 const int d = 32*w + 16*t + r;
 #if defined(RDNA4)
                 // the lane's two runs are keys 4*hi..4*hi+3 (block kb_hi) and 4*hi+8..4*hi+11 (kb_{hi+2})
+                const uint2 v0 = *reinterpret_cast<const uint2 *>(pvg + (size_t) (hi ? kb1 : kb0) * 1024 + d * 4);
+                const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) (hi ? kb3 : kb2) * 1024 + d * 4);
                 vf[t] = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){v0, v1});
 #else
+                const uint2 v0 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb0 * 1024 + d * 4);
+                const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb1 * 1024 + d * 4);
+                const uint2 v2 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb2 * 1024 + d * 4);
+                const uint2 v3 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb3 * 1024 + d * 4);
                 vf[t] = __builtin_bit_cast(qsa3_frag_t, (uint2[4]){v0, v1, v2, v3});
 #endif
             }
@@ -542,6 +570,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             const int row = 16*i + rr, qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
             const int query = QSA3_G * g + qi;
             if (query < s.n_q) {
+                float * dst = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) (kvh * s.gqa + h) * s.o1) + 32*w + dq;
                 *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
             }
         }
@@ -645,10 +674,13 @@ template <typename T>
 struct qsa3_scratch {
     ggml_cuda_pool_alloc<T> pool;
     T *    ptr    = nullptr;
+    size_t n      = 0;
     int    device = -1;
     bool   slab   = false;
 
+    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_) : pool(c.pool()), n(n_), device(c.device) {
         if (n > 0 && ggml_cuda_slab_active(device)) {
+            size_t gen = 0;
             void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
             if (p != nullptr) {
                 ptr  = (T *) p;
@@ -660,6 +692,7 @@ struct qsa3_scratch {
             pool.alloc(n);
             ptr = pool.get();
         }
+    }
     ~qsa3_scratch() {
         if (slab) {
             ggml_cuda_slab_wide_aux_free(device, ptr, n * sizeof(T));
@@ -693,20 +726,35 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     // Fused pack (session 7): one pass per tensor from the natural [D, n_head_kv, n_kv] F16 view into the
     // block layouts the attention kernel reads.  Replaces cast+permute+cont+reshape+permute+cont.
+    qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
+    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
+    {
         const int q4 = nk >> 2;
         const int tk = nh_kv * q4 * 64;
         const int tv = 256 * q4 * nh_kv;
         if (tk > 0) qsa3_pack_keys_kernel  <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
         if (tv > 0) qsa3_pack_values_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
         CUDA_CHECK(cudaGetLastError());
+    }
 
+    qsa3_scratch<uint16_t> ublk(ctx, (size_t) ngroups * cap);
+    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
+    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
+    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
+    qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
     {
+        // rows-kernel dynamic smem: [ns] keys + the nk-bit presence bitmap + 256 scan offsets.
+        // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
+        // rank sort and only the key array is allocated.
         const int    bitmap_words = (nk + 31) / 32;
+        const size_t rows_smem_bm = (size_t) ns * sizeof(int) + (size_t) bitmap_words * sizeof(uint32_t) + 256 * sizeof(int);
         const bool   rows_bitmap  = rows_smem_bm <= 48 * 1024;
+        const size_t rows_smem    = rows_bitmap ? rows_smem_bm : (size_t) ns * sizeof(int);
         const ggml_cuda_kernel_launch_params launch(dim3(n_q), dim3(256), rows_smem, ctx.stream());
         ggml_cuda_kernel_launch(qsa3_rows_kernel, launch, (const int *) ids->data, ids->nb[1], ns, nk,
                                 rows_bitmap ? bitmap_words : 0, srow.get(), sflag.get());
         CUDA_CHECK(cudaGetLastError());
+        const ggml_cuda_kernel_launch_params launch2(dim3(ngroups), dim3(QSA3_MERGE_LANES), (size_t) QSA3_G * ns * sizeof(int), ctx.stream());
         ggml_cuda_kernel_launch(qsa3_merge_kernel, launch2, (const int *) ids->data, ids->nb[1], n_q, ns, nk,
                                 (const int *) srow.get(), (const int *) sflag.get(),
                                 (mask == nullptr && cell_vis != nullptr) ? (const int *) cell_vis->data : nullptr,

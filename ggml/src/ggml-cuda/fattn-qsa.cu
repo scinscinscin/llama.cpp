@@ -42,6 +42,7 @@ static constexpr __device__ int ggml_cuda_fattn_qsa_get_nthreads_device() {
     return QSA_MAX_HEADS*WARP_SIZE;
 }
 
+template<int D, ggml_type type_KV, bool use_logit_softcap> // D == head size
 __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
 static __global__ void flash_attn_qsa(
         const char * Q_ptr,
@@ -565,6 +566,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_pool_alloc<float2> meta(pool);
     float * dst_data = (float *) dst->data;
     if (n_slices > 1) {
+        parts.alloc((size_t) n_slices * ggml_nelements(dst));
+        meta.alloc((size_t) n_slices * ggml_nrows(dst));
         dst_data = parts.ptr;
     }
 
@@ -656,6 +659,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     if (n_slices > 1) {
         const dim3 block_dim_combine(D, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const size_t nbytes_shared_combine = n_slices*sizeof(float2);
         const ggml_cuda_kernel_launch_params launch_params_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<D>, launch_params_combine,
             parts.ptr, meta.ptr, (float *) dst->data, n_slices, (block_q8_1 *) nullptr, (float *) nullptr);
