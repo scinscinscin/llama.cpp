@@ -1607,7 +1607,10 @@ static mmb_ctx_state & mmb_state() {
 // same dump.
 enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
 
+struct mmb_arch_cfg {
     int  min_t          = 512;   // prefill-only: n_tokens >= this may use mmb
+    int  glu_thresh     = 32;    // expert rows >= this take the BN=128 routed-GLU tile
+    int  routed_thresh  = 32;    // expert rows >= this take the BN=128 routed tile
     int  tall_mode      = 2;     // 0 off, 1 narrow tall-M tile, 2 wide (iq4_nl HC down/inject)
     int  tiny_m         = 1;     // warp-per-token F32 kernel for M <= 8 (the hc *_inject pair)
     int  tiny_tt        = 1;     // tokens per warp in that kernel
@@ -1628,11 +1631,16 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
     int  hc16           = 0, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // gatemix default ON (policy 2026-09-21; RDNA3_5-only at its call site)
     int  glu            = 1;     // fused routed gate+up+GLU
     int  bf16w          = 1;     // BF16 dense weights
+    int  bf16_dense     = 0;     // BF16 dense weights take MMB even where mmb_dense_flag() is off (see mmb_bf16_dense)
+    int  bf16_min_t     = 512;   // n_tokens >= this may take the BF16 dense tile (see mmb_bf16_min_t)
     int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
     int  small_tile     = 0;     // BF16 dense on the R4 path: smaller tiles when the 256x128 grid is small (see mmb_small_tile_grid)
     int  small_grid     = 64;    // ... the workgroup count a tile must reach to be taken
     int  routed         = 1;     // the routed MoE (MUL_MAT_ID) path + its fused GLU
     int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
+    int  big_q4k_only   = 0;     // 128x256 dense tile only for Q4_K weights (others take 128x128)
+};
+
 static mmb_arch_cfg mmb_arch_defaults(const int cc) {
     mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {

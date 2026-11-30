@@ -876,7 +876,15 @@ struct ggml_backend_meta_simple_tensor_container {
 // `thread_local` is load-bearing: the slot selects state inside a BUFFER, which every thread of every context
 // shares, so two contexts building graphs on two threads must not see each other's selection.  The thread that
 // builds the graph is the thread that resolves it.
+static thread_local int g_meta_view_slot = 0;
+
+// 8 slots = 4 contexts' pairs.  A target + a drafter is 2; the counter refuses to promise more than it can keep
+// (llama_context warns once when it has to wrap) rather than silently sharing a live context's slot.
+static constexpr int g_meta_n_view_slots = 8;
+static_assert(g_meta_n_view_slots % 2 == 0, "each context owns a PAIR of view slots");
+
 void ggml_backend_meta_set_view_slot(int slot) {
+    GGML_ASSERT(slot >= 0 && slot < g_meta_n_view_slots);
     g_meta_view_slot = slot;
 }
 
@@ -901,6 +909,7 @@ struct ggml_backend_meta_buffer_context {
     //     currently not possible due to graph-external operations in the backend scheduler.
     // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); a slot's pair is created on
     // its first use, so an unused slot costs nothing
+    static constexpr int n_view_slots = g_meta_n_view_slots;
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[n_view_slots][2];
     // views created between graph evals, reset by their creator once the copies that read them are done
@@ -988,6 +997,7 @@ struct ggml_backend_meta_buffer_context {
     // container `index` of the current view slot, created on the slot's first use
     ggml_backend_meta_simple_tensor_container & compute_container(int index) {
         const int slot = g_meta_view_slot;
+        GGML_ASSERT(slot >= 0 && slot < n_view_slots);
         if (slot > 0 && stc_compute[slot][0].ctxs.empty()) {
             for (auto & stc : stc_compute[slot]) {
                 stc = ggml_backend_meta_simple_tensor_container(stc_compute_params, (int) bufs.size());
@@ -2279,6 +2289,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
     if (it == cache->end() || verify_hit) {
         ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
+        const ggml_backend_meta_split_state c = verify_hit ? it->second.get() : ggml_backend_meta_split_state{};   // copy: the recursion may recycle this version
         const ggml_backend_meta_split_state ss = calculate_split_state();
         if (verify_hit) {
             bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;

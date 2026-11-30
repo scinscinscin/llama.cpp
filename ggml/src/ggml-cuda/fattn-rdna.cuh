@@ -1,6 +1,7 @@
 // RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
 // the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
 // hub) so an upstream re-base collides with the predicate call points, not their bodies.
+//
 // Include-order requirement: this header must be included AFTER `FATTN_KQ_STRIDE` is defined
 // (fattn-common.cuh line 9) -- it relies on the includer's definition.
 #pragma once
@@ -286,7 +287,14 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
 static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
+        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
+        case GGML_TYPE_Q4_1:    return GGML_CUDA_FA_Q4_1_Q4_1;
+        case GGML_TYPE_Q5_0:    return GGML_CUDA_FA_Q5_0_Q5_0;
+        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
+        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
         case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
+        case GGML_TYPE_IQ4_NL:  return GGML_CUDA_FA_IQ4_NL_IQ4_NL;
+        case GGML_TYPE_F8_E4M3: return GGML_CUDA_FA_F8_E4M3_F8_E4M3;
         default:                return false;
     }
 }
