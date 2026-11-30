@@ -129,6 +129,7 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
     }
     int device = 0;   // the runtime ORDINAL (not a table position): what `wddm_free` and the log line want
     if (hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return err;
     }
     if (device < 0 || device >= WDDM_MAX_DEVICES) {
@@ -211,7 +212,11 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
                 prefix = a == b;
     }
     int ver = 0;
+    if (hipRuntimeGetVersion(&ver) == hipSuccess && version_out != nullptr) {
         *version_out = ver;
+    } else {
+        (void) hipGetLastError();
+    }
     return true;
 }
 
@@ -221,6 +226,7 @@ bool ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib) {
     const wddm_query_fn query = wddm_query();
     int device = 0;   // the runtime ORDINAL (not a table position)
     if (query == nullptr || hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
     if (device < 0 || device >= WDDM_MAX_DEVICES) {
