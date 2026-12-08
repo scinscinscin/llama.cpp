@@ -12,6 +12,8 @@ struct llama_ubatch;
 
 class llama_batch_allocr;
 
+class llama_kv_stream;
+
 class llama_io_write_i;
 class llama_io_read_i;
 
@@ -29,15 +31,6 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
-
-    // wip/kv-residency (TODO #118) B-A: may this memory's ATTENTION cache take the attendance pool
-    // (`--kv-attendance-pool`, alias `--kv-region-pool`)?  Only the trunk's: the MTP draft's cache is read
-    // densely, so pooling it would only make its reads leave VRAM.
-    bool kv_pool;
-
-    // ...and whether the pool was ASKED for: 0 = off (default), non-zero = on.  The size is derived from the
-    // model (one decode band of the indexer working set), so a legacy numeric request is ignored (r247).
-    int32_t kv_pool_cells;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -104,12 +97,6 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
-
-    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): is this cache WINDOWED, i.e. may its
-    // spilled leading cells be prefetched into a device staging ring (`--kv-window`)?  The graph asks this once
-    // per attention layer, so the declare hook below is unreachable on a cache that has no spill: false on every
-    // default run, and false for the recurrent caches (their "KV" is a state, not a cell grid).
-    virtual bool kv_stage_active() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -165,15 +152,18 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
-    // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's footprint -- the compact device pool that is
-    // VRAM and the pinned host mirror that holds the whole context.  Both 0 when the pool is off.  It is not
-    // derivable from `memory_breakdown()`: the mirror and the pool live behind different buffer types AND
-    // the mirror's bytes are reported against the host bucket (memory_breakdown() charges them there so
-    // `--fit` sizes a context around the pool), so `--fit` could not tell a pooled cache from a plain one.
-    virtual void kv_pool_bytes(size_t & vram, size_t & ram) const {
-        vram = 0;
-        ram  = 0;
+    // KV streaming (llama-kv-stream.h), null if this memory does not stream
+    virtual llama_kv_stream * get_kv_stream() { return nullptr; }
+
+    // KV streaming: resize the pool of resident pages to the pages that fit in resident_size bytes (between batches);
+    // false if this memory does not stream. decode: resident_size also holds the device slots, sized to the pages that
+    // stream once a batch of n_tokens is placed, plus some headroom
+    virtual bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens = 0) {
+        (void) resident_size; (void) decode; (void) n_tokens; return false;
     }
+
+    // KV streaming: after a decode resize, whether a batch of n_tokens more could stream more pages than the slots hold
+    virtual bool kv_stream_needs_resize(uint32_t n_tokens) const { (void) n_tokens; return false; }
 
     // the graph entries (nodes + leafs) this memory module's graph builders add to EVERY graph, on top of
     // what the model's own builder produces.  Today that is the KV Hadamard rotation: a rotated cache

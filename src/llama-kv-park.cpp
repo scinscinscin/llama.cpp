@@ -24,9 +24,6 @@
 // to end (its mechanism, the `common_memory` wrappers and the server's idle-slot policy), so it is block 12's
 // TU.  Moved VERBATIM; the group's only dependency is its own `LLAMA_KV_PARK_DEBUG` reader.
 //
-// The one edge out of this block is `park_move` -> `kv_pool_invalidate()` (block 14): a park rewrites cells in
-// place, so the attendance pool's residency claims must be dropped.  That edge is the row in
-// `patches/BLOCK-CLOSURE-ALLOW.tsv`.
 
 // LLAMA_KV_PARK_DEBUG=1: log every park, unpark and compaction move, and why a park or an unpark is refused
 static bool llama_kv_park_debug() {
@@ -136,10 +133,6 @@ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
     }
 
     ggml_backend_meta_set_scratch_views(false);
-
-    // wip/kv-residency (TODO #118) B-A: a park moves cells in place (a copy, not a writer), so the pool's
-    // residency claims no longer describe the mirror.
-    kv_pool_invalidate();
 }
 
 // the cells of seq_id in stream 0, when they form one run that holds no other sequence: [lo, hi); else lo == hi
@@ -212,17 +205,14 @@ bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
     // i.e. exactly the behaviour the parking gate compares against.  A region-backed cache is opt-in
     // (`LLAMA_KV_REGION=1`), so the default path is unchanged.
     //
-    // TODO #123: the attendance pool's mirror is grown on demand, so growing it to a park's destination would pin
-    // the WHOLE context again (a park packs to `cells.size()`), which is the host-RAM cost #123 exists to remove.
-    // It therefore declines for the same reason the window does, and the gate reports the save-and-clear fallback.
-    if (kv_region || kv_pool_page != 0) {
+    // A region-backed cache is opt-in (`LLAMA_KV_REGION=1`), so the default path is unchanged.
+    if (kv_region) {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            LLAMA_LOG_WARN("%s: the KV is a growable/windowed REGION (LLAMA_KV_REGION) or an attendance POOL whose "
-                    "mirror is grown on demand (--kv-attendance-pool): a park moves cells to the TOP of the cache, "
-                    "which would map (and pin) the whole context, so idle slots are saved to the prompt cache and "
-                    "cleared instead of parked (one state copy per idle transition)\n",
+            LLAMA_LOG_WARN("%s: the KV is a growable REGION (LLAMA_KV_REGION): a park moves cells to the TOP of "
+                    "the cache, which would map (and pin) the whole context, so idle slots are saved to the prompt "
+                    "cache and cleared instead of parked (one state copy per idle transition)\n",
                     __func__);
         }
         return false;
@@ -383,7 +373,7 @@ void llama_kv_cache::park_give_up_copy(llama_seq_id seq_id_src, llama_seq_id seq
 }
 
 
-// (patch-restructure T5: moved out of `prepare`).  `func` is `prepare`'s name, see kv_region_buft_pick.
+// (patch-restructure T5: moved out of `prepare`).  `func` is `prepare`'s name.
 void llama_kv_cache::park_give_up_batch(const std::vector<llama_ubatch> & ubatches, const char * func) {
     // a batch for a parked sequence (the caller did not seq_unpark() it): parking is given up, so that the attention
     // range (get_n_kv) never stops below cells of a sequence in the batch.  No data move here: a decode may be in flight

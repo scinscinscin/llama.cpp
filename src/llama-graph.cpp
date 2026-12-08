@@ -15,7 +15,6 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
-#include "llama-kv-region.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
@@ -41,12 +40,15 @@ static constexpr int64_t LLM_KQ_MASK_DERIVED_KV_STRIDE = 256;
 
 // V3: build the packed kq mask for a cache context, and register the compact per-cell state that the
 // flash attention kernel can use instead of it when the derived form is possible.
+// compact: the mask may cover only the last cells (llama_kv_cache::get_n_kv_mask); only for masks that only flash
+// attention reads
 ggml_tensor * llm_graph_context::build_attn_inp_kq_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_derived, bool force_f16) const {
-    const auto n_kv     = mctx->get_n_kv();
+        bool allow_derived, bool force_f16, bool compact) const {
+    const auto n_kv     = compact ? mctx->get_n_kv_mask(ubatch, cparams.causal_attn, cparams.flash_attn) : mctx->get_n_kv();
+    const auto n_kv_all = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -61,11 +63,12 @@ ggml_tensor * llm_graph_context::build_attn_inp_kq_mask(
     // instead of this mask.  The mask itself is still created and still filled whenever anything else
     // consumes it - only when it ends up with no consumer at all does the allocator leave it
     // unallocated (no VRAM, no host copy, no per-ubatch fill).
+    // the derived form covers the whole extent (the K/V rows), whatever the packed mask's width is
     if (allow_derived && cparams.kq_mask_derived && cparams.flash_attn &&
-            n_stream == 1 && n_kv % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
+            n_stream == 1 && n_kv_all % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
         auto inp = std::make_unique<llm_graph_input_kq_derived>(hparams, cparams, mctx);
 
-        inp->cell_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
+        inp->cell_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv_all, n_stream);
         inp->tok_lo   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens/n_stream, n_stream);
         inp->tok_hi   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens/n_stream, n_stream);
 
@@ -144,8 +147,9 @@ static bool can_reuse_kq_mask(
         ggml_tensor * kq_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
-    const auto n_kv     = mctx->get_n_kv();
+        const llama_cparams & cparams,
+        bool compact = false) {
+    const auto n_kv     = compact ? mctx->get_n_kv_mask(ubatch, cparams.causal_attn, cparams.flash_attn) : mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -163,7 +167,8 @@ static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool compact = false) {
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -177,7 +182,7 @@ static bool can_reuse_attn_mask(
     }
 
     if (!use_rows) {
-        return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
+        return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams, compact);
     }
 
     bool res = true;
@@ -191,12 +196,20 @@ static bool can_reuse_attn_mask(
     return res;
 }
 
+// KV streaming: gathers are built for one page layout, and the attention waits only if pages stream
+static bool can_reuse_kv_stream(const llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx) {
+    const llama_kv_stream * stream = mctx->get_kv_stream();
+    return !stream || (inp->kv_synced == stream->synced() &&
+            (inp->kv_layout == stream->layout() || inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens ||
+             stream->paged_prefill()));
+}
+
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
 llm_attn_mask llm_graph_context::build_attn_inp_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_derived) const {
+        bool allow_derived, bool compact) const {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -205,7 +218,7 @@ llm_attn_mask llm_graph_context::build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
-        attn_mask.raw = build_attn_inp_kq_mask(mctx, ubatch, cparams, allow_derived);
+        attn_mask.raw = build_attn_inp_kq_mask(mctx, ubatch, cparams, allow_derived, false, compact);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -829,6 +842,14 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+
+    // unallocated when unused (gathers, nothing streams)
+    if (self_kv_pages && self_kv_pages->buffer) {
+        mctx->set_input_kv_pages(self_kv_pages);
+    }
+    if (self_kv_tag && self_kv_tag->buffer) {
+        mctx->set_input_kv_tag(self_kv_tag);
+    }
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -841,7 +862,10 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams, true);
+    res &= n_kv == mctx->get_n_kv();
+
+    res &= can_reuse_kv_stream(this, mctx);
 
     return res;
 }
@@ -1391,6 +1415,13 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     // (set_input_attn_mask guards an unallocated mask internally)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
+    if (inp_attn->self_kv_pages && inp_attn->self_kv_pages->buffer) {
+        mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
+    }
+    if (inp_attn->self_kv_tag && inp_attn->self_kv_tag->buffer) {
+        mctx->get_attn()->set_input_kv_tag(inp_attn->self_kv_tag);
+    }
+
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     inp_rs->set_extra_input(mctx->get_recr());
@@ -1418,7 +1449,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams, true);
+    res &= inp_attn->n_kv == mctx->get_attn()->get_n_kv();
+
+    res &= can_reuse_kv_stream(inp_attn.get(), mctx->get_attn());
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3568,11 +3602,19 @@ std::unique_ptr<llm_graph_input_attn_kv> llm_graph_context::build_attn_inp_kv_im
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(mctx_cur, ubatch, cparams, true);
+        inp->self_attn_mask = build_attn_inp_attn_mask(mctx_cur, ubatch, cparams, true, true);
+        inp->n_kv = mctx_cur->get_n_kv();
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
+
+    inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
+    inp->self_kv_tag   = mctx_cur->build_input_kv_tag(ctx0);
+    if (const llama_kv_stream * stream = mctx_cur->get_kv_stream()) {
+        inp->kv_layout = stream->layout();
+        inp->kv_synced = stream->synced();
+    }
 
     return inp;
 }
@@ -3641,6 +3683,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
     ggml_tensor * v;
+    llama_kv_stream_attn kv_attn;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3656,25 +3699,14 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
-
-        // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
-        // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
-        // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
-        // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
-        // cannot stage exports no proc address and the hook is null.
-        if (mctx_cur->kv_stage_active()) {
-            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
-            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
-            // through `view_src`), so the buffer comes from the root.
-            const ggml_tensor * k_root = k;
-            while (k_root->view_src != nullptr) {
-                k_root = k_root->view_src;
-            }
-            if (declare != nullptr && k_root->buffer != nullptr) {
-                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
-            }
+        if (inp->self_kv_pages) {
+            GGML_ASSERT(inp->self_attn_mask.rows == nullptr);
+            kv_attn = mctx_cur->get_kv_stream_attn(ctx0, gf, il, n_tokens);
+            k = kv_attn.k;
+            v = kv_attn.v;
+        } else {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
         }
     }
 
@@ -3684,6 +3716,29 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
+
+    // KV streaming: the attention reads the pool through the layer's page table, and waits for the streamed pages
+    // note: build_attn_mha already expanded the node, so new sources have to be added to the graph explicitly
+    if (inp->self_kv_pages) {
+        const auto & fa = res->get_fused_nodes().back();
+        GGML_ASSERT(fa.op == LLM_FUSED_OP_FLASH_ATTN && fa.il == il);
+        if (kv_attn.table >= 0) {
+            ggml_flash_attn_ext_set_pages(fa.tensor, inp->self_kv_pages, kv_attn.table, llama_kv_stream::page_size,
+                    kv_attn.ring_k, kv_attn.ring_v);
+            ggml_build_forward_expand(gf, inp->self_kv_pages);
+            if (kv_attn.runs) {
+                ggml_flash_attn_ext_set_page_runs(fa.tensor, kv_attn.runs);
+            }
+            if (kv_attn.ring_k) {
+                ggml_build_forward_expand(gf, kv_attn.ring_k);
+                ggml_build_forward_expand(gf, kv_attn.ring_v);
+            }
+        }
+        if (kv_attn.ready) {
+            ggml_flash_attn_ext_set_sync(fa.tensor, inp->self_kv_tag, kv_attn.ready, kv_attn.consumed);
+            ggml_build_forward_expand(gf, inp->self_kv_tag);
+        }
+    }
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);

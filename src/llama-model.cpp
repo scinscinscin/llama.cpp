@@ -4140,9 +4140,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx),
-                            /* kv_pool           */ params.kv_pool,
-                            /* kv_pool_cells     */ params.kv_pool_cells);
+                            /* filter_idx        */ std::move(filter_idx));
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
@@ -4163,8 +4161,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* kv_pool           */ params.kv_pool,
-                            /* kv_pool_cells     */ params.kv_pool_cells);
+                            /* attn_stream_size  */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size,
+                            /* attn_stream_size_decode */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size_decode);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -4992,10 +4990,6 @@ bool llama_model_moe_host_expert_dev(const struct llama_model * model, int32_t i
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
-}
-
-bool llama_model_has_kv_indexer(const struct llama_model * model) {
-    return model->hparams.indexer_head_size > 0;
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

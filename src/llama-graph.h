@@ -438,6 +438,16 @@ public:
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
+    // KV streaming: page tables, I32 [n_kv/page_size, n_layer], the step tag, I32 [1], and what the graph was built for:
+    // the page layout (gathers) and whether the attention waits for streamed pages
+    ggml_tensor * self_kv_pages = nullptr;
+    ggml_tensor * self_kv_tag   = nullptr;
+    uint64_t      kv_layout     = 0;
+    bool          kv_synced     = false;
+
+    // the attended cells the graph was built for (a compact KQ mask no longer changes with them)
+    uint32_t      n_kv          = 0;
+
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
     //       llm_graph_params from a previous batch, causing stack-use-after-return
@@ -1465,14 +1475,17 @@ struct llm_graph_context {
             const llama_ubatch & ubatch,
             const llama_cparams & cparams,
             bool allow_derived,
-            bool force_f16 = false) const;
+            bool force_f16 = false,
+            bool compact   = false) const;
 
     // the packed mask (or the kv_rows-indexed form when fused_kv_rows is on) for a cache context
+    // compact: the mask may cover only the last cells (llama_kv_cache::get_n_kv_mask)
     llm_attn_mask build_attn_inp_attn_mask(
             const llama_kv_cache_context * mctx,
             const llama_ubatch & ubatch,
             const llama_cparams & cparams,
-            bool allow_derived = true) const;
+            bool allow_derived = true,
+            bool compact       = false) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

@@ -64,6 +64,10 @@
 #include <sys/systemcfg.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
@@ -1755,22 +1759,6 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
-    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
-    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
-    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
-    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
-    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
-    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
-    // cannot reach the loader, which is why `auto` counts as a request).
-    //
-    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
-    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
-    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
-    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
-            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
-        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
-    }
-
     // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
     // bounds, and they have different severities:
     //
@@ -2279,8 +2267,6 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.drop_compute_buffers = params.drop_compute_buffers;
     // the delivery's KV-placement options (block 15; all three default off since r247)
     cparams.spec_draft_kv_window = params.speculative.draft.kv_window;
-    cparams.kv_region_pool       = params.kv_region_pool;
-    cparams.kv_resident_cells    = params.kv_resident_cells;
 
     // issue #238: a multimodal projector feeds 2-D (M-RoPE) positions into this context, and the packed KQ
     // mask must be part of the compute reserve for those.  Without a projector the context only ever sees
@@ -2293,6 +2279,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+
+    cparams.kv_resident_size = params.kv_stream ? params.kv_resident_size : 0;
+    // also given to a draft context that does not stream: it then only shrinks its compute buffers between prefills
+    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
+    // a decode step verifies up to the longest draft plus one token in every slot
+    cparams.n_tokens_decode = (uint32_t) (std::max(params.n_parallel, 1) * (common_speculative_n_max(&params.speculative) + 1));
 
     return cparams;
 }
@@ -2936,6 +2928,27 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+// a checkpoint holds hundreds of MiB, and filling a fresh allocation is dominated by faulting in its 4 KiB pages (about
+// 3 GB/s): allocate without touching the memory, ask for transparent huge pages, then size it
+// the allocator of these buffers is no-init, so reserve/resize do not zero-fill; ask for transparent huge pages so
+// faulting the checkpoint in is not the bottleneck
+template <typename T>
+static void checkpoint_buf_resize(T & buf, size_t size) {
+    if (size > buf.capacity()) {
+        T().swap(buf); // the old contents are overwritten anyway, do not copy them
+        buf.reserve(size);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        const uintptr_t page  = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t begin = ((uintptr_t) buf.data() + page - 1) & ~(page - 1);
+        const uintptr_t end   = ((uintptr_t) buf.data() + size) & ~(page - 1);
+        if (end > begin) {
+            madvise((void *) begin, end - begin, MADV_HUGEPAGE); // best effort
+        }
+#endif
+    }
+    buf.resize(size);
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -2974,7 +2987,7 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_tgt.resize(ckpt_size);
+    checkpoint_buf_resize(data_tgt, ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
@@ -2992,7 +3005,7 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    checkpoint_buf_resize(data_dft, ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {

@@ -28,6 +28,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache.cpp
     llama-kv-region.cpp
     llama-kv-mask.cpp
+    llama-kv-stream.cpp
     llama-kv-park.cpp
     llama-lazy-reader.cpp
     llama-kv-cache-iswa.cpp

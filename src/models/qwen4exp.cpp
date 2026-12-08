@@ -272,8 +272,8 @@ static bool qwen4exp_mtp_sparse_arm(int64_t n_tokens, int64_t n_kv,
 
 // wip/kv-residency (TODO #118) B2: does the ATTENTION cache stream at this extent?
 //
-// A windowed KV (block 15, `--kv-window`) keeps only its newest W cells in VRAM and the older
-// tail in pinned host RAM.  When the used extent has passed W, every read of a spilled cell comes over the
+// A streamed KV (`--kv-stream`) keeps its resident K/V pages in VRAM and the rest of the context in host
+// memory.  When the used extent has passed the resident pool, every read of a non-resident page comes over the
 // PCIe link instead of VRAM, so the DENSE decode arm -- which reads the whole used extent every step -- pays
 // `bytes/55.7 GB/s` where the sparse arm reads ~top_k cells.  Measured on Flash-Next IQ3_XXS (`-ncmoe 48`,
 // q8_0, 1 GPU, `-n 400`): a streamed KV decodes **+34 % (51k) / +32.5 % (103k) / +49 % (180k)** faster with the
@@ -2606,32 +2606,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
     }
 
-    // wip/kv-residency (TODO #118) B-A step 2: the ATTENDANCE POOL -- the sparse decode reads its K/V out
-    // of a compact device pool through a page table instead of the whole cache (`BA-POOL-DESIGN.md`).  The
-    // pool carries copies only; the CELL-indexed cache tensor (the pinned host mirror) stays authoritative,
-    // so the mask / visibility keys keep addressing cells and only the K/V gather is redirected.
-    //
-    // Decode band only: a prefill's union of selections is not sparse (every block is somebody's top-k), so
-    // a prefill chunks through the pool would thrash it and would need the capacity of the whole context.
-    // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
-    ggml_tensor * top_k_kv = nullptr;
-    if (qsa_sparse && mctx_cur->has_kv_pool()) {
-        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
-        if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
-            top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
-            ggml_build_forward_expand(gf, top_k_kv);
-        }
-    }
-    // ours: a batch that wrote the mirror without the resolve unmaps the pages it wrote (ggml_kv_pool_drop)
-    if (top_k_kv == nullptr && mctx_cur->has_kv_pool()) {
-        if (ggml_tensor * drop = mctx_cur->build_kv_pool_drop(ctx0, inp->get_k_idxs(), il)) {
-            ggml_build_forward_expand(gf, drop);
-        }
-    }
-
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = top_k_kv != nullptr ? mctx_cur->get_k_pool(ctx0, il) : mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = top_k_kv != nullptr ? mctx_cur->get_v_pool(ctx0, il) : mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
     // the natural cache views, kept for the qsa3 packs (which must cast before permuting)
     ggml_tensor * k_raw = k;
     ggml_tensor * v_raw = v;
@@ -2650,10 +2627,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // derives each cell's visibility from cell_vis/q_vis instead - see findings 2c
         cur = ggml_flash_attn_qsa(ctx0, q_p, k, v, top_k, kq_mask, kq_scale, 0.0f,
                 qsa_cell_vis, qsa_q_vis);
-        if (top_k_kv != nullptr) {
-            // the K/V gather follows the page table; the mask / visibility keys stay at the cell ids
-            ggml_flash_attn_qsa_set_kv_idx(cur, top_k_kv);
-        }
         // qsa3 (packed-block WMMA) needs the packed F16 layouts; it is prefill-only, so the whole
         // W=1..8 decode/verify band keeps the VEC kernel and width purity holds by construction.
         // Compile-time gate (see LLAMA_QSA3_ENABLE at the top of this file, default 1) plus the
@@ -2895,12 +2868,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cur = build_attn(inp,
                     nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
-        // ours: the dense arm wrote the mirror without the pool's resolve (see build_attn_qsa)
-        if (inp->mctx->has_kv_pool()) {
-            if (ggml_tensor * drop = inp->mctx->build_kv_pool_drop(ctx0, inp->get_k_idxs(), il)) {
-                ggml_build_forward_expand(gf, drop);
-            }
-        }
     }
     cb(cur, "attn_pregate", il);
 

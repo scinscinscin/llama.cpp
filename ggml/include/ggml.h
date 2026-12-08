@@ -62,10 +62,15 @@
 #define GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS 8
 #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO   9
 #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
-#define GGML_MAX_SRC            12
+// paged K/V form (ggml_flash_attn_ext_set_pages): page table, the ring K/V and the step tag
+#define GGML_FA_EXT_SRC_PAGES               11
+#define GGML_FA_EXT_SRC_RING_K              12
+#define GGML_FA_EXT_SRC_RING_V              13
+#define GGML_FA_EXT_SRC_TAG                 14
+#define GGML_MAX_SRC            16
 
 #ifdef __cplusplus
-static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_MAX_SRC,
+static_assert(GGML_FA_EXT_SRC_TAG < GGML_MAX_SRC,
               "the fork's FLASH_ATTN_EXT slots must stay inside GGML_MAX_SRC");
 #endif
 #define GGML_MAX_N_THREADS      512
@@ -435,7 +440,6 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_FLASH_ATTN_QSA,
-        GGML_OP_KV_POOL,
         GGML_OP_INDEXER_TOPK,
         GGML_OP_INDEXER_SCORE,
         GGML_OP_INDEXER_FILL,
@@ -2332,6 +2336,9 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    // A mask with fewer than n_kv columns covers the last mask->ne[0] K/V rows; the rows before them are visible (as a
+    // mask value of 0). Supported by the CPU and CUDA/HIP backends.
+    //
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2413,6 +2420,47 @@ extern "C" {
             struct ggml_tensor * tok_lo,
             struct ggml_tensor * tok_hi);
 
+    // Paged K/V: k and v hold a pool of pages of page_size rows ([n_embd, n_pool_rows, n_head_kv, 1]), and the attended
+    // sequence is pages->ne[0]*page_size rows long (n_kv for the mask). pages (I32 [n_pages, n_tables]) holds page
+    // tables, of which row `table` is used (e.g. one table per layer in one input). In it, entry i >= 0 is the pool page
+    // that holds logical page i, and entry i < 0 means logical page i is page -1 - entry of ring_k/ring_v (same row
+    // layout as k/v). ring_k and ring_v may be NULL if no entry is negative.
+    GGML_API void ggml_flash_attn_ext_set_pages(
+            struct ggml_tensor * a,
+            struct ggml_tensor * pages,
+            int32_t              table,
+            int32_t              page_size,
+            struct ggml_tensor * ring_k,
+            struct ggml_tensor * ring_v);
+
+    // A run of consecutive logical pages that are also consecutive in the pool (pool != 0) or in the ring
+    struct ggml_fa_page_run {
+        int32_t page; // first logical page
+        int32_t pos;  // its page in the pool or the ring
+        int32_t n;    // pages
+        int32_t pool;
+    };
+
+    struct ggml_fa_page_runs {
+        int32_t                   n;
+        struct ggml_fa_page_run * runs;
+    };
+
+    // Paged K/V: the page table as runs, in host memory that the caller keeps current until the graph is computed.
+    // Lets a backend split the attention into contiguous parts (and keeps the graph from being captured).
+    GGML_API void ggml_flash_attn_ext_set_page_runs(
+            struct ggml_tensor             * a,
+            const struct ggml_fa_page_runs * runs);
+
+    // K/V written by another queue (e.g. a copy engine): the op waits until *ready >= tag[0] before it reads them (only
+    // the ring when pages are set) and stores *consumed = tag[0] once it no longer needs them. ready and consumed must be
+    // visible to the host and the backend (e.g. pinned host memory). tag: I32 [1].
+    GGML_API void ggml_flash_attn_ext_set_sync(
+            struct ggml_tensor * a,
+            struct ggml_tensor * tag,
+            const uint32_t     * ready,
+            uint32_t           * consumed);
+
     // qwen4exp QSA sparse attention: attend only over the cells that the
     // indexer's top-k names, instead of the whole KV cache.  The mask is the
     // base kq_mask and is gathered in-kernel at the idx positions.
@@ -2448,56 +2496,6 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_qsa_get_prec(
             const struct ggml_tensor * a);
 
-    // wip/kv-residency (TODO #118) B-A: give the sparse reader a SEPARATE K/V position list, so the
-    // cells' K/V can live in a compact page pool while the mask / visibility keys stay indexed by
-    // the original cell number.  `kv_idx` has idx's shape and type; NULL = K/V at idx (the shipped
-    // behaviour, byte-identical).
-    GGML_API void ggml_flash_attn_qsa_set_kv_idx(
-            struct ggml_tensor * a,
-            struct ggml_tensor * kv_idx);
-
-    // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
-    //
-    // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
-    // cell-indexed copies (pinned host memory, one full cache each), and `pool_k`/`pool_v` are a
-    // compact device pool of `n_pages` pages of `page_cells` cells each.  `tbl[block]` is the page
-    // table (the slot holding that block, or -1) and `inv[slot]` its inverse (-1 when the slot is
-    // free).  For every selected cell id in `ids` this op
-    //   * writes its POOL position into dst (the K/V position list the reader uses),
-    //   * claims a slot for a block that is not resident (evicting the slot's previous block),
-    //   * and copies the claimed page (and every page a cell in `wids` was just written to) from
-    //     the mirror into the pool.
-    // The writers write the mirror only, so no invalidation is ever needed: a page that receives a
-    // write is re-filled from the mirror here, and a miss is filled from the mirror before the
-    // attention reads it.  `ctr` is a 4-int device counter (claim cursor, miss count, fills, ids).
-    // `wids` is the I64 cell list the batch just wrote (NULL = no dirty pages).
-    GGML_API struct ggml_tensor * ggml_kv_pool(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * ids,
-            struct ggml_tensor  * tbl,
-            struct ggml_tensor  * inv,
-            struct ggml_tensor  * ctr,
-            struct ggml_tensor  * mirror_k,
-            struct ggml_tensor  * mirror_v,
-            struct ggml_tensor  * pool_k,
-            struct ggml_tensor  * pool_v,
-            struct ggml_tensor  * wids,
-            struct ggml_tensor  * use);
-
-    // ours: the attendance pool's DROP form (same op, op param 1 = 1).  A batch that writes the KV mirror
-    // without resolving through the pool (a prefill chunk, a dense-arm batch) leaves any resident copy of the
-    // pages it wrote stale; this unmaps them (tbl[cell / page_cells] = -1), so the next resolve claims them
-    // again and fills them from the mirror.  `wids` is the I64/I32 cell list the batch wrote.
-    GGML_API struct ggml_tensor * ggml_kv_pool_drop(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * wids,
-            struct ggml_tensor  * tbl,
-            int                   page_cells);
-
-    // the page size in cells (one QSA indexer block); stored in the op params
-    GGML_API void ggml_kv_pool_set_page(
-            struct ggml_tensor * a,
-            int                   page_cells);
 
     // fused expand + mask + top-k for the indexer: value[c] = score[cell_blk[c]] + additive[c]
     // src0: block scores [n_blocks, n_tps, n_stream] F32

@@ -89,6 +89,13 @@ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t 
 }
 
 bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
+    // KV streaming: the paged attention reads the pool through the page table, so the FA node's K rows are
+    // pool slots, not the cache cells the derived cell_pos is sized to, and the paged kernel never reads the
+    // derived form - it aligns the packed mask to the cells (ggml_flash_attn_ext_n_kv).  Keep the packed mask.
+    if (stream) {
+        return false;
+    }
+
     // alibi writes a distance into the mask, that is a value, not a predicate
     if (hparams.use_alibi) {
         return false;

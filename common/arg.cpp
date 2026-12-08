@@ -918,6 +918,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
+    if (params.kv_resident_size_decode > 0 && !params.kv_stream) {
+        throw std::invalid_argument("error: --kv-resident-mib-decode requires --kv-stream\n");
+    }
+    if (params.kv_stream && params.kv_resident_size == 0) {
+        throw std::invalid_argument("error: --kv-stream requires --kv-resident-mib\n");
+    }
+
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
@@ -1739,72 +1746,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_unified = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
-    add_opt(common_arg(
-        {"--kv-window"}, "[auto|N]",
-        string_format("the RESIDENT WINDOW of the attention KV, in cells: 'auto', '0' (off: fully resident), or N "
-                      "cells (default: %s).  The newest N cells stay in VRAM and everything older moves to pinned "
-                      "system RAM inside the SAME reservation -- one copy, no page table, no kernel change.  "
-                      "LOSSLESS and model-agnostic: nothing is dropped, a spilled cell is just read over the PCIe "
-                      "link, and that read costs decode in proportion to the depth past the window -- a window at "
-                      "or above the run depth costs nothing.  'auto' "
-                      "is sized by --fit; without --fit the cache declines it and says so.  OFF by default: a "
-                      "placement this consequential is an opt-in.  NOT the attendance pool (which keeps a device "
-                      "CACHE of a host-authoritative copy) and NOT the draft window (which TRUNCATES the "
-                      "drafter's cache).  LLAMA_KV_RESIDENT_CELLS is this option's deprecated alias",
-                      params.kv_resident_cells < 0 ? "auto" : std::to_string(params.kv_resident_cells).c_str()),
-        [](common_params & params, const std::string & value) {
-            if (is_autoy(value)) {
-                params.kv_resident_cells = -1;
-            } else if (is_falsey(value)) {
-                params.kv_resident_cells = 0;
-            } else {
-                try {
-                    const int v = std::stoi(value);
-                    if (v < 0) {
-                        throw std::invalid_argument("negative");
-                    }
-                    params.kv_resident_cells = v;
-                } catch (...) {
-                    throw std::invalid_argument(
-                        string_format("error: unknown value for --kv-window: '%s'\n", value.c_str()));
-                }
-            }
-        }
-    ).set_env("LLAMA_ARG_KV_WINDOW"));
-    add_opt(common_arg(
-        {"--kv-region-pool", "--kv-attendance-pool"}, "[on|off]",
-        string_format("take the ATTENDANCE POOL for the attention KV: <bool> = on/off (default: %s).  The KV's "
-                      "AUTHORITATIVE copy moves to a pinned host mirror and the device keeps a compact pool of "
-                      "indexer pages plus a page table, which the sparse QSA decode resolves through (a miss is "
-                      "one DMA fill, then it hits).  Only a qwen4exp trunk can take it (a uniform indexer-block "
-                      "geometry, one stream, device-offloaded K/V); it declines everywhere else, on an integrated "
-                      "GPU, and while the resident window is active -- the two are ALTERNATIVES for the same "
-                      "bytes (cache-and-fill vs spill-and-read), never layers.  It buys VRAM (a ~204 MiB pool "
-                      "instead of a 1.6-2.4 GiB KV) but costs prompt throughput on a KV that fits (~48 %% of "
-                      "pp32K), so it is a fittability feature and OFF by default.  The pool's SIZE is derived from "
-                      "the model (one decode band of the indexer working set); a legacy numeric size or 'auto' is "
-                      "accepted for compatibility and IGNORED",
-                      params.kv_region_pool != 0 ? "on" : "off"),
-        [](common_params & params, const std::string & value) {
-            if (is_autoy(value)) {
-                // the r246 spelling for "the system's size": still ON, and the cache says the value is ignored
-                params.kv_region_pool = -1;
-            } else if (common_arg_utils::is_truthy(value)) {
-                params.kv_region_pool = 1;
-            } else if (is_falsey(value)) {
-                params.kv_region_pool = 0;
-            } else {
-                try {
-                    // a legacy numeric size (r246): accepted, and IGNORED by the cache -- it stays non-zero so
-                    // the cache can SEE that a size was asked for and say it is not a knob any more
-                    params.kv_region_pool = std::stoi(value);
-                } catch (...) {
-                    throw std::invalid_argument(string_format(
-                        "error: unknown value for --kv-attendance-pool: '%s'\n", value.c_str()));
-                }
-            }
-        }
-    ).set_env("LLAMA_ARG_KV_REGION_POOL"));
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
@@ -3062,6 +3003,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_cpu_share = share;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--kv-stream"},
+        "[EXPERIMENTAL] keep the KV cache in host memory and only --kv-resident-mib of it on the GPU (requires -fa on, "
+        "a q8_0 K cache and a q4_0 V cache)",
+        [](common_params & params) {
+            params.kv_stream = true;
+        }
+    ).set_env("LLAMA_ARG_KV_STREAM"));
+    add_opt(common_arg(
+        {"--kv-resident-mib"}, "N",
+        "with --kv-stream: GPU memory in MiB for the resident KV pages",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB"));
+    add_opt(common_arg(
+        {"--kv-resident-mib-decode"}, "N",
+        "with --kv-stream: GPU memory in MiB for the resident KV pages and the streaming slots between prefills, when the "
+        "compute buffers shrink to decode size (default: --kv-resident-mib, and the compute buffers keep their prefill size)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident_size_decode = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB_DECODE"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

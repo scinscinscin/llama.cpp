@@ -16,6 +16,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 
@@ -9759,7 +9760,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     }
 }
 
-void ggml_compute_forward_flash_attn_ext(
+static void ggml_compute_forward_flash_attn_ext_prec(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
@@ -9776,6 +9777,141 @@ void ggml_compute_forward_flash_attn_ext(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// Paged K/V and cross-queue sync (ggml_flash_attn_ext_set_pages, ggml_flash_attn_ext_set_sync): wait for the producer,
+// gather the logical rows into the end of the work buffer, run the contiguous path on them, then release. A mask
+// narrower than the K/V is widened there too (visible columns first).
+static void ggml_compute_forward_flash_attn_ext_paged(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * pages = dst->src[GGML_FA_SRC_PAGES];
+    const ggml_tensor * tag   = dst->src[GGML_FA_SRC_TAG];
+
+    const uint32_t t = tag ? (uint32_t) *(const int32_t *) tag->data : 0;
+    if (tag && params->ith == 0) {
+        const volatile uint32_t * ready = ggml_flash_attn_ext_get_ready(dst);
+        while (*ready < t) {
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
+    ggml_tensor d = *dst;
+    for (int i = GGML_FA_SRC_PAGES; i <= GGML_FA_SRC_TAG; ++i) {
+        d.src[i] = nullptr;
+    }
+
+    // the end of the work buffer: [K copy][V copy] when paged, then the widened mask (ggml_graph_plan reserves the space)
+    const ggml_tensor * mask = dst->src[3];
+    const int64_t n_kv_all = ggml_flash_attn_ext_n_kv(dst);
+    const int64_t col0     = ggml_flash_attn_ext_mask_col0(dst);
+    const size_t  size_m   = col0 > 0 ? (size_t) n_kv_all*mask->ne[1]*mask->ne[2]*mask->ne[3]*sizeof(ggml_fp16_t) : 0;
+    char * mbase = (char *) (((uintptr_t) params->wdata + params->wsize - size_m) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
+
+    ggml_tensor kg;
+    ggml_tensor vg;
+    if (pages) {
+        const ggml_tensor * ring_k = dst->src[GGML_FA_SRC_RING_K];
+        const ggml_tensor * ring_v = dst->src[GGML_FA_SRC_RING_V];
+        const int64_t page_size = ggml_get_op_params_i32(dst, GGML_FA_PARAM_PAGE_SIZE);
+        const int64_t n_kv = pages->ne[0]*page_size;
+        const int32_t * table = ggml_flash_attn_ext_get_pages(dst);
+
+        // contiguous [D, n_kv, H, 1] copies at the end of the work buffer (ggml_graph_plan reserves the space)
+        const size_t row_k = ggml_row_size(k->type, k->ne[0]);
+        const size_t row_v = ggml_row_size(v->type, v->ne[0]);
+        const size_t size_k = n_kv*row_k*k->ne[2];
+        const size_t size_v = n_kv*row_v*v->ne[2];
+        char * base = (char *) (((uintptr_t) mbase - size_k - size_v) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
+
+        kg = *k;
+        vg = *v;
+        kg.view_src = vg.view_src = nullptr;
+        kg.ne[1] = vg.ne[1] = n_kv;
+        kg.nb[1] = row_k; kg.nb[2] = n_kv*row_k; kg.nb[3] = size_k;
+        vg.nb[1] = row_v; vg.nb[2] = n_kv*row_v; vg.nb[3] = size_v;
+        kg.data = base;
+        vg.data = base + size_k;
+
+        auto gather = [&](const ggml_tensor * pool, const ggml_tensor * ring, ggml_tensor & out, size_t row, int64_t r) {
+            const int64_t h = r / n_kv;
+            const int64_t i = r % n_kv;
+            const int64_t e = table[i / page_size];
+            const ggml_tensor * src_t = e >= 0 ? pool : ring;
+            const int64_t src_row = (e >= 0 ? e : -1 - e)*page_size + i % page_size;
+            GGML_ASSERT(src_t && src_row < src_t->ne[1]);
+            const char * src = (const char *) src_t->data + src_row*src_t->nb[1] + h*src_t->nb[2];
+            memcpy((char *) out.data + i*out.nb[1] + h*out.nb[2], src, row);
+        };
+
+        if (tag) {
+            ggml_barrier(params->threadpool);
+        }
+        const int64_t n_rows_k = n_kv*k->ne[2];
+        const int64_t n_rows   = n_rows_k + n_kv*v->ne[2];
+        for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+            if (r < n_rows_k) {
+                gather(k, ring_k, kg, row_k, r);
+            } else {
+                gather(v, ring_v, vg, row_v, r - n_rows_k);
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        d.src[1] = &kg;
+        d.src[2] = &vg;
+    } else if (tag) {
+        ggml_barrier(params->threadpool);
+    }
+
+    ggml_tensor mg;
+    if (col0 > 0) {
+        mg = *mask;
+        mg.view_src = nullptr;
+        mg.ne[0] = n_kv_all;
+        mg.nb[1] = n_kv_all*sizeof(ggml_fp16_t);
+        mg.nb[2] = mg.nb[1]*mg.ne[1];
+        mg.nb[3] = mg.nb[2]*mg.ne[2];
+        mg.data  = mbase;
+        const int64_t n_rows = mask->ne[1]*mask->ne[2]*mask->ne[3];
+        for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+            const int64_t i1 = r % mask->ne[1], i2 = (r / mask->ne[1]) % mask->ne[2], i3 = r / (mask->ne[1]*mask->ne[2]);
+            ggml_fp16_t * out = (ggml_fp16_t *) ((char *) mg.data + i1*mg.nb[1] + i2*mg.nb[2] + i3*mg.nb[3]);
+            const ggml_fp16_t zero = GGML_CPU_FP32_TO_FP16(0.0f);
+            for (int64_t j = 0; j < col0; ++j) {
+                out[j] = zero;
+            }
+            memcpy(out + col0, (const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2] + i3*mask->nb[3],
+                   mask->ne[0]*sizeof(ggml_fp16_t));
+        }
+        ggml_barrier(params->threadpool);
+        d.src[3] = &mg;
+    }
+
+    ggml_compute_forward_flash_attn_ext_prec(params, &d);
+
+    if (tag) {
+        ggml_barrier(params->threadpool);
+        if (params->ith == 0) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile uint32_t *) ggml_flash_attn_ext_get_consumed(dst) = t;
+        }
+    }
+}
+
+void ggml_compute_forward_flash_attn_ext(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    // the kv_rows form (src[5]) reads the mask's columns as K/V rows and keeps a mask narrower than its K/V:
+    // that is the row list itself, not the compact-mask form the widening below implements
+    const bool compact_mask = ggml_flash_attn_ext_mask_col0(dst) > 0 && !dst->src[5] && ggml_get_op_params_i32(dst, 4) == 0;
+    if (dst->src[GGML_FA_SRC_PAGES] || dst->src[GGML_FA_SRC_TAG] || compact_mask) {
+        ggml_compute_forward_flash_attn_ext_paged(params, dst);
+        return;
+    }
+    ggml_compute_forward_flash_attn_ext_prec(params, dst);
 }
 
 // ggml_compute_forward_flash_attn_qsa

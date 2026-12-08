@@ -663,7 +663,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
         // upstream #33063's indexed bias: the fold serves the q8_0 GQA-6 decode shape, which is never a
         // biased op (the fold's dispatch requires a native q8_0 pair and no bias reaches it), so it
         // carries the parameter for the fattn_kernel_t signature and ignores it.
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        float      * __restrict__ lse) {
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q      = Q_ptr;
     const char   * GGML_CUDA_RESTRICT K      = K_ptr;
@@ -679,6 +680,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
     float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
     GGML_UNUSED(KV_rows_ptr);
     GGML_UNUSED(bias);
+    GGML_UNUSED(lse); // the per-row log-sum-exp is written by the MMA kernel only
 
     // Skip unused kernel variants for faster compilation:
 

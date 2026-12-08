@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#include "ggml-cuda/copy-engine.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -31,7 +32,6 @@
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/indexer-topk.cuh"
-#include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/indexer-score.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
@@ -3894,7 +3894,7 @@ static bool ggml_cuda_kv_stage_mirror_fill(ggml_backend_cuda_buffer_context * ct
     }
 
     // The oracle (LLAMA_KV_STAGE_VERIFY=1): read the region AGAIN through a second path and compare.  It costs
-    // a second pass, so never time this arm (the LLAMA_KV_POOL_VERIFY precedent).
+    // a second pass, so never time this arm.
     if (ggml_cuda_kv_stage_verify()) {
         std::vector<char> again(len);
         for (int64_t st = 0; st < t.ne2; ++st) {
@@ -7663,395 +7663,6 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
     return ggml_backend_cuda_host_buffer_type_dev(0);
 }
 
-// wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's host mirror buffer type.
-//
-// The pool's authoritative copy of the KV lives in pinned host RAM (a spilled cell is read by a kernel at
-// the link rate, and pinned host memory is what makes that legal with XNACK off).  It cannot be
-// `ROCm_Host`: that buffer type reports `is_host`, and the scheduler places the consumers of a host
-// buffer on the CPU backend when the device is discrete -- the KV's write path (`SET_ROWS`) and the FA
-// read must run on the GPU.  This type is therefore a DEVICE buffer type (its `device` is the CUDA
-// device, `is_host` is NULL) whose backing allocation is pinned host memory, so every op that touches it
-// is scheduled exactly as it would be on the device buffer (`wip/kv-residency/BA-POOL-DESIGN.md` §5).
-//
-// TODO #123: the mirror is GROWN ON DEMAND instead of being pinned in full at creation.  A context that
-// is never used at depth used to pin its whole `-c` worth of host RAM (3.2 GiB at -c 262144 with q8_0),
-// which is non-swappable; now the buffer reserves one contiguous VA range and pins only the units a run's
-// cell watermark reaches.  It has to stay CPU addressable -- the mirror is AUTHORITATIVE, so every host
-// path (state I/O, the KV's own writers, `get_k`/`get_v`) dereferences `tensor->data` directly -- and a
-// VMM host-location mapping is NOT CPU addressable (measured: `hostmap-hazard-probe.cc --cpu-store`), so
-// the backing is a page-aligned `mmap` reservation whose mapped prefix is pinned with `cudaHostRegister`.
-// Both sides then see the SAME pointer (UVA, measured: the host pointer is the device pointer and a kernel
-// reads/writes it both ways), which is exactly the property the old one-shot `cudaMallocHost` gave.  A chunk
-// is never unmapped (every cell can be read) and a chunk above the watermark is never touched: every write
-// grows first, and a read above it is refused loudly (the windowed KV's `grow_for` discipline).
-//
-// Windows keeps the one-shot pinned allocation: `mmap`/`cudaHostRegister` over a reserved range is a
-// POSIX-only shape here, and the Windows arm is not exercised by this campaign's gates.
-struct ggml_backend_cuda_kv_pool_mirror_ctx {
-    void * base  = nullptr;   // the contiguous reservation (page aligned)
-    size_t size  = 0;         // the reserved extent (a whole number of units, >= the buffer size)
-    size_t unit  = 0;         // grow granularity
-    std::vector<uint8_t> mapped;   // one flag per unit
-    size_t mapped_bytes = 0;
-    bool   full  = false;     // the whole extent is pinned at creation (the Windows arm)
-
-    struct tensor {
-        size_t  off   = 0;    // byte offset in the reservation
-        size_t  nb1   = 0;    // one cell
-        size_t  nb2   = 0;    // one stream
-        int64_t ne2   = 0;
-        size_t  cells = 0;
-    };
-    std::vector<tensor> tensors;
-};
-
-static const char * ggml_backend_cuda_kv_pool_mirror_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    // MUST be unique per device: `llama_kv_cache` keys its buft -> context map by NAME (`strcmp`), so two
-    // device bufts that answer the same string collapse into the FIRST one's context -- every layer on the
-    // other devices then gets its mirror tensors in device 0's buffer type, and its resolve node (mirror on
-    // one device, pool on the other) is claimed by no backend at all: `GGML_ASSERT(*cur_backend_id != -1)`
-    // in the scheduler's split.  Same discipline as the windowed KV's region buffer type, which reuses the
-    // plain CUDA getter for exactly this reason.
-    return ((ggml_backend_cuda_buffer_type_context *) buft->context)->name.c_str();
-}
-
-static bool ggml_backend_buft_is_cuda_kv_pool_mirror(ggml_backend_buffer_type_t buft) {
-    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_kv_pool_mirror_buffer_type_name;
-}
-
-static size_t ggml_cuda_kv_pool_mirror_unit() {
-    return ggml_cuda_kv_region_env_mib("LLAMA_KV_POOL_MIRROR_UNIT_MIB", 1) << 20;
-}
-
-static void * ggml_backend_cuda_kv_pool_mirror_get_base(ggml_backend_buffer_t buffer) {
-    return ((ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context)->base;
-}
-
-static void ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    if (ctx == nullptr) {
-        return;
-    }
-    if (ctx->full) {
-        CUDA_CHECK(cudaFreeHost(ctx->base));
-    }
-#if !defined(_WIN32)
-    else {
-        for (size_t i = 0; i < ctx->mapped.size(); ++i) {
-            if (!ctx->mapped[i]) {
-                continue;
-            }
-            const size_t off = i * ctx->unit;
-            const cudaError_t err = cudaHostUnregister((char *) ctx->base + off);
-            if (err != cudaSuccess) {
-                (void) cudaGetLastError();
-            }
-        }
-        if (munmap(ctx->base, ctx->size) != 0) {
-            GGML_LOG_WARN("%s: munmap of the KV pool mirror failed: %s\n", __func__, strerror(errno));
-        }
-    }
-#endif
-    delete ctx;
-}
-
-// Is [off, off + bytes) inside an already-pinned unit?  A read above the watermark is not a promise that the
-// cells are live (and the VA is not mapped), so the callers refuse it loudly instead of faulting.
-static bool ggml_backend_cuda_kv_pool_mirror_is_mapped(
-        const ggml_backend_cuda_kv_pool_mirror_ctx * ctx, size_t off, size_t bytes) {
-    if (ctx->full) {
-        return true;
-    }
-    if (bytes == 0) {
-        return true;
-    }
-    if (off > ctx->size || bytes > ctx->size - off) {
-        return false;
-    }
-    const size_t first = off / ctx->unit;
-    const size_t last  = (off + bytes - 1) / ctx->unit;
-    for (size_t i = first; i <= last; ++i) {
-        if (!ctx->mapped[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Pin every unit that intersects [off, off + bytes).  Called from the grow hook (the cell watermark, before a
-// batch's graph runs) and from the host write paths (a state restore can write any cell index).
-static bool ggml_backend_cuda_kv_pool_mirror_ensure(
-        ggml_backend_cuda_kv_pool_mirror_ctx * ctx, size_t off, size_t bytes) {
-    if (ctx->full) {
-        return true;
-    }
-    if (bytes == 0) {
-        return true;
-    }
-    if (off > ctx->size || bytes > ctx->size - off) {
-        GGML_LOG_ERROR("%s: a %.2f MiB request at %.2f MiB is outside the %.2f MiB KV pool mirror\n", __func__,
-                (double) bytes / 1048576.0, (double) off / 1048576.0, (double) ctx->size / 1048576.0);
-        return false;
-    }
-#if defined(_WIN32)
-    GGML_LOG_ERROR("%s: the growable KV pool mirror is POSIX-only; this buffer should have been pinned in full\n", __func__);
-    return false;
-#else
-    const size_t first = off / ctx->unit;
-    const size_t last  = (off + bytes - 1) / ctx->unit;
-    for (size_t i = first; i <= last; ++i) {
-        if (ctx->mapped[i]) {
-            continue;
-        }
-        const size_t uoff = i * ctx->unit;
-        const size_t len  = std::min(ctx->unit, ctx->size - uoff);
-        // The mirror is NON-SWAPPABLE RAM: the same ceiling the windowed KV's spill uses.  A refusal is a
-        // grow failure, not something to continue past (the graph would read an unmapped unit).
-        if (!ggml_cuda_kv_spill_allow(len)) {
-            return false;
-        }
-        void * p = mmap((char *) ctx->base + uoff, len, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (p != (char *) ctx->base + uoff) {
-            GGML_LOG_ERROR("%s: mmap of a %.2f MiB KV pool mirror unit at %.2f MiB failed: %s\n", __func__,
-                    (double) len / 1048576.0, (double) uoff / 1048576.0, strerror(errno));
-            return false;
-        }
-        const cudaError_t err = cudaHostRegister(p, len, 0);
-        if (err != cudaSuccess) {
-            (void) cudaGetLastError();
-            GGML_LOG_ERROR("%s: failed to pin a %.2f MiB KV pool mirror unit at %.2f MiB: %s\n", __func__,
-                    (double) len / 1048576.0, (double) uoff / 1048576.0, cudaGetErrorString(err));
-            (void) mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-            return false;
-        }
-        ctx->mapped[i] = 1;
-        ctx->mapped_bytes += len;
-    }
-    return true;
-#endif
-}
-
-static enum ggml_status ggml_backend_cuda_kv_pool_mirror_init_tensor(
-        ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    if (tensor->view_src != nullptr || tensor->data == nullptr) {
-        return GGML_STATUS_SUCCESS;
-    }
-    ggml_backend_cuda_kv_pool_mirror_ctx::tensor t;
-    t.off   = (size_t) ((char *) tensor->data - (char *) ctx->base);
-    t.nb1   = tensor->nb[1];
-    t.nb2   = tensor->nb[2];
-    t.ne2   = tensor->ne[2];
-    t.cells = tensor->ne[1];
-    ctx->tensors.push_back(t);
-    return GGML_STATUS_SUCCESS;
-}
-
-static void ggml_backend_cuda_kv_pool_mirror_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
-        uint8_t value, size_t offset, size_t size) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    const size_t off = (size_t) ((char *) tensor->data - (char *) ctx->base) + offset;
-    if (!ggml_backend_cuda_kv_pool_mirror_ensure(ctx, off, size)) {
-        GGML_LOG_ERROR("%s: refusing a write above the pinned KV pool mirror\n", __func__);
-        return;
-    }
-    memset((char *) tensor->data + offset, value, size);
-}
-
-static void ggml_backend_cuda_kv_pool_mirror_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
-        const void * data, size_t offset, size_t size) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    const size_t off = (size_t) ((char *) tensor->data - (char *) ctx->base) + offset;
-    if (!ggml_backend_cuda_kv_pool_mirror_ensure(ctx, off, size)) {
-        GGML_LOG_ERROR("%s: refusing a write above the pinned KV pool mirror\n", __func__);
-        return;
-    }
-    memcpy((char *) tensor->data + offset, data, size);
-}
-
-static void ggml_backend_cuda_kv_pool_mirror_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
-        void * data, size_t offset, size_t size) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    const size_t off = (size_t) ((char *) tensor->data - (char *) ctx->base) + offset;
-    if (!ggml_backend_cuda_kv_pool_mirror_is_mapped(ctx, off, size)) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            GGML_LOG_ERROR("%s: a read above the pinned KV pool mirror (no cell there has been written); "
-                    "returning zeros.  Please report the reproduction.\n", __func__);
-        }
-        memset(data, 0, size);
-        return;
-    }
-    memcpy(data, (const char *) tensor->data + offset, size);
-}
-
-static bool ggml_backend_cuda_kv_pool_mirror_cpy_tensor(ggml_backend_buffer_t buffer,
-        const ggml_tensor * src, ggml_tensor * dst) {
-    if (src->buffer == nullptr) {
-        return false;
-    }
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    const size_t nbytes = ggml_nbytes(dst);
-    const size_t off = (size_t) ((char *) dst->data - (char *) ctx->base);
-    if (!ggml_backend_cuda_kv_pool_mirror_ensure(ctx, off, nbytes)) {
-        return false;
-    }
-    if (ggml_backend_buffer_is_host(src->buffer) ||
-            (src->buffer != nullptr && src->buffer->iface.get_base == ggml_backend_cuda_kv_pool_mirror_get_base)) {
-        const auto * sctx = (const ggml_backend_cuda_kv_pool_mirror_ctx *) src->buffer->context;
-        const size_t soff = (size_t) ((const char *) src->data - (const char *) sctx->base);
-        if (!ggml_backend_cuda_kv_pool_mirror_is_mapped(sctx, soff, nbytes)) {
-            return false;
-        }
-        memcpy(dst->data, src->data, nbytes);
-        return true;
-    }
-    // a device source: let its own buffer read it back (the legacy "slow copy" path)
-    ggml_backend_tensor_get(src, dst->data, 0, nbytes);
-    return true;
-}
-
-static void ggml_backend_cuda_kv_pool_mirror_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    if (ctx->full) {
-        memset(ctx->base, value, buffer->size);
-        return;
-    }
-    // Only what is pinned exists.  A unit that is mapped later is fresh `mmap` memory, i.e. already zero, so a
-    // clear(false) above the watermark is a no-op and a mid-run `clear(true)` is exact over the live units.
-    for (size_t i = 0; i < ctx->mapped.size(); ++i) {
-        if (!ctx->mapped[i]) {
-            continue;
-        }
-        const size_t off = i * ctx->unit;
-        if (off >= buffer->size) {
-            break;
-        }
-        memset((char *) ctx->base + off, value, std::min(ctx->unit, buffer->size - off));
-    }
-}
-
-static const ggml_backend_buffer_i ggml_backend_cuda_kv_pool_mirror_buffer_i = {
-    /* .free_buffer     = */ ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer,
-    /* .get_base        = */ ggml_backend_cuda_kv_pool_mirror_get_base,
-    /* .init_tensor     = */ ggml_backend_cuda_kv_pool_mirror_init_tensor,
-    /* .memset_tensor   = */ ggml_backend_cuda_kv_pool_mirror_memset_tensor,
-    /* .set_tensor      = */ ggml_backend_cuda_kv_pool_mirror_set_tensor,
-    /* .get_tensor      = */ ggml_backend_cuda_kv_pool_mirror_get_tensor,
-    /* .set_tensor_2d   = */ NULL,
-    /* .get_tensor_2d   = */ NULL,
-    /* .cpy_tensor      = */ ggml_backend_cuda_kv_pool_mirror_cpy_tensor,
-    /* .clear           = */ ggml_backend_cuda_kv_pool_mirror_clear,
-    /* .reset           = */ NULL,
-};
-
-static ggml_backend_buffer_t ggml_backend_cuda_kv_pool_mirror_buffer_type_alloc_buffer(
-        ggml_backend_buffer_type_t buft, size_t size) {
-    auto * ctx = new ggml_backend_cuda_kv_pool_mirror_ctx();
-#if defined(_WIN32)
-    const cudaError_t err = cudaMallocHost(&ctx->base, size);
-    if (err != cudaSuccess) {
-        (void) cudaGetLastError();
-        GGML_LOG_ERROR("%s: failed to pin %.2f MiB for the KV pool mirror: %s\n", __func__,
-                (double) size / 1048576.0, cudaGetErrorString(err));
-        delete ctx;
-        return nullptr;
-    }
-    ctx->size = size;
-    ctx->full = true;
-#else
-    ctx->unit = ggml_cuda_kv_pool_mirror_unit();
-    ctx->size = ((size + ctx->unit - 1) / ctx->unit) * ctx->unit;
-    void * base = mmap(nullptr, ctx->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (base == MAP_FAILED) {
-        GGML_LOG_ERROR("%s: failed to reserve %.2f MiB of VA for the KV pool mirror: %s\n", __func__,
-                (double) ctx->size / 1048576.0, strerror(errno));
-        delete ctx;
-        return nullptr;
-    }
-    ctx->base = base;
-    ctx->mapped.assign(ctx->size / ctx->unit, 0);
-#endif
-    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(
-            buft, ggml_backend_cuda_kv_pool_mirror_buffer_i, ctx, size);
-    return buffer;
-}
-
-// TODO #123: grow the mirror to the first `n_cells` cells of every tensor it holds.  Registered as a proc
-// address (`ggml_backend_cuda_kv_pool_mirror_grow`) and called from `llama_kv_cache::grow_regions()` with the
-// same padded n_kv the windowed KV uses -- the padded extent is what the graph's views read.
-static int ggml_backend_cuda_kv_pool_mirror_grow(ggml_backend_buffer_t buffer, uint32_t n_cells) {
-    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer) {
-        return 0;
-    }
-    auto * ctx = (ggml_backend_cuda_kv_pool_mirror_ctx *) buffer->context;
-    if (ctx->full) {
-        return 1;
-    }
-    const size_t before = ctx->mapped_bytes;
-    for (const auto & t : ctx->tensors) {
-        if (t.nb1 == 0 || t.cells == 0) {
-            continue;
-        }
-        const size_t cells = std::min<size_t>(n_cells, t.cells);
-        for (int64_t s = 0; s < t.ne2; ++s) {
-            const size_t off = t.off + (size_t) s * t.nb2;
-            if (!ggml_backend_cuda_kv_pool_mirror_ensure(ctx, off, cells * t.nb1)) {
-                GGML_LOG_ERROR("%s: the KV pool mirror cannot be grown to %u cells (tensor at %.2f MiB): a batch "
-                        "that reads above the pinned extent would fault the GPU.  Lower -c, lower the run's depth, "
-                        "or raise LLAMA_KV_SPILL_RAM_PCT.\n", __func__, n_cells, (double) t.off / 1048576.0);
-                return -1;
-            }
-        }
-    }
-    if (ggml_cuda_kv_region_debug() && ctx->mapped_bytes != before) {
-        GGML_LOG_INFO("%s: %u cells -> KV pool mirror pinned %.2f of %.2f MiB (+%.2f MiB)\n", __func__, n_cells,
-                (double) ctx->mapped_bytes / 1048576.0, (double) buffer->size / 1048576.0,
-                (double) (ctx->mapped_bytes - before) / 1048576.0);
-    }
-    return 1;
-}
-
-static ggml_backend_buffer_type_t ggml_backend_cuda_kv_pool_mirror_buffer_type_dev(int device) {
-    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-
-    static struct ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
-    static bool init[GGML_CUDA_MAX_DEVICES] = {};
-
-    if (!init[device]) {
-        bufts[device] = {
-            /* .iface    = */ {
-                /* .get_name            = */ ggml_backend_cuda_kv_pool_mirror_buffer_type_name,
-                /* .alloc_buffer        = */ ggml_backend_cuda_kv_pool_mirror_buffer_type_alloc_buffer,
-                /* .alloc_buffer_n      = */ NULL,
-                /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
-                /* .get_max_size        = */ NULL,
-                /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
-                /* .get_alloc_size_n    = */ NULL,
-                /* .is_host             = */ NULL,
-            },
-            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
-            /* .context  = */ new ggml_backend_cuda_buffer_type_context{device,
-                    std::string(GGML_CUDA_NAME) + "_KV_Pool_Mirror" + std::to_string(device), 0},
-        };
-        init[device] = true;
-    }
-
-    return &bufts[device];
-}
-
-// reached from the KV cache by proc address (no new public symbol in the delivery library)
-static ggml_backend_buffer_type_t ggml_backend_cuda_kv_pool_mirror_buft_for_dev(ggml_backend_dev_t dev) {
-    for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
-        if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
-            return ggml_backend_cuda_kv_pool_mirror_buffer_type_dev(i);
-        }
-    }
-    return nullptr;
-}
-
 // wip/apu-expert-gtt P2: the GTT expert store's buffer type -- the UMA-only resident expert tier.
 //
 // The region itself (one `mmap` + `MADV_HUGEPAGE`, registered ONCE `Mapped|ReadOnly`, sliced into
@@ -9941,12 +9552,8 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
         case GGML_OP_FLASH_ATTN_QSA:
             ggml_cuda_flash_attn_qsa(ctx, dst);
             break;
-        case GGML_OP_KV_POOL:
-            ggml_cuda_kv_pool(ctx, dst);
-            break;
         case GGML_OP_INDEXER_TOPK:
             ggml_cuda_indexer_top_k(ctx, dst);
-            break;
             break;
         case GGML_OP_INDEXER_SCORE:
             ggml_cuda_indexer_score(ctx, dst);
@@ -10042,12 +9649,12 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 }
 
 
-// wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's mirror is pinned host memory in a device-carrying
-// buffer type, so the four async tensor copies below must not treat its pointer as device VRAM: a
-// `cudaMemcpyAsync` "H2D" into host memory is not a legal description of the copy, and the "D2H" reads are
-// really host-to-host.  Do them as a host copy, ordered behind the compute stream so a state save cannot read
-// the mirror while a graph is still writing it.  (The pool's own read path never goes through here.)
-static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx) {
+// wip/kv-residency (TODO #117): the KV region's state save/restore copies go through the region buffer's own
+// interface (it maps the destination cells as the right kind first), but that path is synchronous on the
+// DEFAULT stream, which does not wait for the compute stream.  Order it behind the compute stream so a state
+// save cannot read the KV while a graph is still writing it (a restore torn in the middle of a batch is a
+// silent wrong answer on the next save).
+static void ggml_cuda_kv_region_copy_sync(ggml_backend_cuda_context * cuda_ctx) {
     ggml_cuda_async_input_drain(cuda_ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 }
@@ -10056,23 +9663,17 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
-        memcpy((char *) tensor->data + offset, data, size);
-        return;
-    }
-
     // TODO #124: a WINDOWED KV region's write must go through the BUFFER's `set_tensor`, which maps the
     // destination cells as the right kind first (`grow_for`): a state restore can write ANY cell index, and a
     // raw H2D into the region's VA would write into unmapped VA above the watermark (a GPU fault, not an
     // error) or into the wrong kind below the spill boundary.  Synchronous on purpose -- this is a state
     // restore, not a hot path.
     if (buf->iface.set_tensor == ggml_backend_cuda_kv_region_set_tensor) {
-        // Ordered like the pool mirror above: the buffer-path copy is synchronous on the DEFAULT stream, which
+        // Ordered behind the compute stream: the buffer-path copy is synchronous on the DEFAULT stream, which
         // does not wait for the compute stream -- so sync it first, or a restore lands in the middle of the
         // batch that is still reading the destination cells (measured: the windowed/split state-pipe arm
         // restored torn text in every cycle until this wait was added).
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
+        ggml_cuda_kv_region_copy_sync(cuda_ctx);
         ggml_backend_tensor_set(tensor, data, offset, size);
         return;
     }
@@ -10128,20 +9729,14 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
-        memcpy(data, (const char *) tensor->data + offset, size);
-        return;
-    }
-
     // TODO #124: a windowed region's read goes through the buffer, so it is bound-checked against the mapped
     // extent (a state read of a cell the region never mapped is a caller bug, and the region says so instead
     // of reading whatever the VA resolves to).
     if (buf->iface.get_tensor == ggml_backend_cuda_kv_region_get_tensor) {
         // ... and the same ordering on the read side: a blocking default-stream read does not wait for the
         // compute stream, and a state save that reads the KV while the batch is still writing it saves a TORN
-        // state (a silent wrong answer on the next restore).  The pool mirror does exactly this.
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
+        // state (a silent wrong answer on the next restore).
+        ggml_cuda_kv_region_copy_sync(cuda_ctx);
         ggml_backend_tensor_get(tensor, data, offset, size);
         return;
     }
@@ -10162,14 +9757,6 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
-        for (size_t i = 0; i < n_copies; ++i) {
-            memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
-        }
-        return;
-    }
-
     // TODO #124: a WINDOWED KV region write must go through the BUFFER's `set_tensor`, which grows/maps the
     // right kind for the destination cells first (a restore can write any cell index); a raw H2D into the
     // region's VA would write into unmapped VA above the watermark (a GPU fault, not an error) or into the
@@ -10180,7 +9767,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     // 4.2 s for one batched restore of a windowed 16k cache (`gate-state-pipe.sh` save+load 4 686 ms against the
     // synchronous arm's 41 ms) while a row is only a few hundred bytes.
     if (buf->iface.set_tensor_2d == ggml_backend_cuda_kv_region_set_tensor_2d) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
+        ggml_cuda_kv_region_copy_sync(cuda_ctx);
         buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
     }
@@ -10284,14 +9871,6 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
-        for (size_t i = 0; i < n_copies; ++i) {
-            memcpy((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size);
-        }
-        return;
-    }
-
     // TODO #124 / issue #313: a WINDOWED KV region's backing can be MIXED (its older cells are pinned host memory
     // mapped into the region's VA) and a 2-D copy on that VA is refused by the driver outright on some stacks,
     // so the region's 2-D directions are 1-D only and go through the BUFFER's own interface, which is where the
@@ -10299,7 +9878,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     // whole chunk per sync; the per-row synchronous copies this used to loop over measured 480 ms on the batched
     // save and 4.2 s on the batched restore of a windowed 16k cache (gate-state-pipe.sh).
     if (buf->iface.get_tensor_2d == ggml_backend_cuda_kv_region_get_tensor_2d) {
-        ggml_cuda_kv_pool_mirror_sync(cuda_ctx);
+        ggml_cuda_kv_region_copy_sync(cuda_ctx);
         buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
     }
@@ -10566,6 +10145,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        // paged attention split by page runs reads the runs on the host when it is launched
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_get_page_runs(node)) {
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -12969,6 +12553,10 @@ struct ggml_backend_cuda_device_context {
     int op_offload_min_batch_size;
 };
 
+int ggml_cuda_dev_index(ggml_backend_dev_t dev) {
+    return ((ggml_backend_cuda_device_context *) dev->context)->device;
+}
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -13667,20 +13255,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FLASH_ATTN_QSA:
             return ggml_cuda_flash_attn_qsa_supported(dev_ctx->device, op);
-        case GGML_OP_KV_POOL:
-            if (ggml_get_op_params_i32(op, 1) == 1) {
-                // ours: the drop form (ggml_kv_pool_drop)
-                return op->type == GGML_TYPE_I32 && op->src[0] != nullptr &&
-                    (op->src[0]->type == GGML_TYPE_I64 || op->src[0]->type == GGML_TYPE_I32) &&
-                    op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32;
-            }
-            // the page-table resolve: I32 ids -> I32 pool positions, plus the mirror->pool fills
-            return op->type == GGML_TYPE_I32 && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
-                op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 &&
-                op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 &&
-                op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 &&
-                op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
-                op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
         case GGML_OP_INDEXER_TOPK:
             return ggml_cuda_indexer_top_k_supported(dev_ctx->device, op);
         case GGML_OP_INDEXER_SCORE:
@@ -13723,8 +13297,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
         // is registered host memory, one address with the device VA), so an expert table placed in it stays in
         // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
         // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
-        (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
-        (ggml_backend_buft_is_cuda_kv_pool_mirror(buft) && buft->device == dev);
+        (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev);
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -14769,12 +14342,6 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
-    if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
-        return (void *) ggml_backend_cuda_kv_pool_mirror_buft_for_dev;
-    }
-    if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_grow") == 0) {
-        return (void *) ggml_backend_cuda_kv_pool_mirror_grow;
-    }
     if (strcmp(name, "ggml_backend_cuda_kv_region_buft") == 0) {
         return (void *) ggml_backend_cuda_kv_region_buft_for_dev;
     }
@@ -14850,6 +14417,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_copy_engine") == 0) {
+        return (void *)ggml_cuda_copy_engine_get_iface;
     }
     return nullptr;
 }

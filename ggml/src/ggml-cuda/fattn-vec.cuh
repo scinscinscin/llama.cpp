@@ -51,7 +51,9 @@ static __global__ void flash_attn_ext_vec(
                             const fattn_kv_stage_t,
                             // wip/fa-stage-chunking (TODO #114): MMA-prefill only.
                             float2 *, const int,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        float      * __restrict__ lse) {
+    GGML_UNUSED(lse); // the per-row log-sum-exp is written by the MMA kernel only
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;

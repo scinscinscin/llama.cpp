@@ -187,7 +187,8 @@ using fattn_kernel_t = void (*)(
         // only by the two exactly-sliceable absolute-KV optimizations (the masked-group bitmap and the
         // KV_max bound), so a chunk keeps both.
         const int kv_start,
-        const fattn_bias_indexed bias);
+        const fattn_bias_indexed bias,
+        float        * __restrict__ lse); // optional per-row log-sum-exp of the attention logits (MMA kernel only)
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1925,6 +1926,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse,
         // wip/fa-stage-chunking: when non-null, publish the merged result for this row as an
         // UNNORMALIZED partial plus its (max, rowsum), element-major, instead of a final value.
         float2 * __restrict__ kv_partial_meta,
@@ -2014,6 +2016,9 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         *dst = dst_val;
     } else {
         *dst = fattn_normalize(dst_val, rowsum);
+        if (lse && tid == 0) {
+            lse[(sequence*ne01 + jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+        }
     }
 }
 
@@ -2024,6 +2029,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_general(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse,
         float2 * __restrict__ kv_partial_meta,   // wip/fa-stage-chunking: see the uniform variant
         const int ne01, const int ne02,
         const int gqa_ratio,
@@ -2133,6 +2139,9 @@ static __global__ void flash_attn_stream_k_fixup_general(
         *dst = dst_val;
     } else {
         *dst = fattn_normalize(dst_val, rowsum);
+        if (lse && tid == 0) {
+            lse[(sequence*ne01 + jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+        }
     }
 }
 
@@ -2368,6 +2377,10 @@ void launch_fattn(
     const ggml_tensor * tok_hi   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
 
     ggml_tensor * KQV = dst;
+
+    // the per-row log-sum-exp the paged decode's split-K parts merge with (nullptr unless requested)
+    float * lse = nullptr;
+    memcpy(&lse, KQV->op_params + GGML_FA_PARAM_LSE, sizeof(lse));
 
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
@@ -3105,7 +3118,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, lp,
-                dst_d, fixup_d, partial_d,
+                dst_d, fixup_d, lse, partial_d,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_launched,
                  gqa_ratio, bpt, fd0, fd1, fd2);
         } else if (ntiles_dst % nblocks_launched != 0) {
@@ -3122,7 +3135,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, lp,
-                dst_d, fixup_d, partial_d,
+                dst_d, fixup_d, lse, partial_d,
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
@@ -3250,7 +3263,7 @@ void launch_fattn(
                 // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                 // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
                 // never carries a bias -- the kernel ignores it (GGML_UNUSED(bias)).
-                fattn_bias_indexed{});
+                fattn_bias_indexed{}, lse);
             CUDA_CHECK(cudaGetLastError());
 
             sk_fold(ntiles_kv_c, nblocks, part, chunk_fix.ptr, part_meta);
@@ -3344,7 +3357,8 @@ void launch_fattn(
                            has_bias ? (const int32_t *) bias_indices->data : nullptr,
                            has_bias ? bias_table->ne[0] : 0,
                            has_bias ? bias_indices->ne[0] : 0,
-                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
+                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0},
+        lse
     );
     CUDA_CHECK(cudaGetLastError());
 

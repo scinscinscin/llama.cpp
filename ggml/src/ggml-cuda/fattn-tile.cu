@@ -88,7 +88,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     // The one selection function shared with the launcher and the node's scratch sizing (TODO 71).
     const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc,
-                                                           ggml_flash_attn_ext_has_indexed_bias(dst));
+                                                           ggml_flash_attn_ext_bias_is_indexed(dst));
 
     FATTN_TILE_CASE(F16)
     FATTN_TILE_CASE(Q4_0)

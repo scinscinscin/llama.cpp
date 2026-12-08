@@ -473,6 +473,13 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        size_t kv_resident_size; // KV streaming: device bytes for resident K/V pages, the rest of the context is kept in host memory, 0 = disabled [EXPERIMENTAL]
+        size_t kv_resident_size_decode; // KV streaming: device bytes for the resident pages and the streaming slots between prefills (batches
+                                        // of at most n_tokens_decode tokens), when the compute buffers shrink to decode size; also shrinks a
+                                        // draft (MTP) context's compute buffers then, 0 = disabled [EXPERIMENTAL]
+        uint32_t n_tokens_decode;       // with kv_resident_size_decode: the largest batch that runs with the decode buffers, e.g. the slots
+                                        // times (draft length + 1); 0 = 4
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -511,27 +518,14 @@ extern "C" {
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
 
-        // --- the delivery's KV-placement options (block 15; all three are also command-line flags, and all
-        // three DEFAULT TO OFF: a placement that changes decode cannot be a default) ---
+        // --- the delivery's KV-placement option (block 15; also a command-line flag, DEFAULT OFF:
+        // a placement that changes decode cannot be a default) ---
         int32_t spec_draft_kv_window;  // MTP draft context only (`--spec-draft-kv-window`): its KV window in
                                        // CELLS per sequence (-1 = auto policy, 0 = a full `n_ctx` cache,
                                        // N = N cells; DEFAULT 0 since r247).  A window DROPS the drafter's
                                        // oldest cells; the target verifies every drafted token, so a truncated
                                        // draft can only be slower, never wrong.  Measured: -9.7 % of MTP
                                        // decode on a tensor split at 105k tokens past a 65536-cell window
-                                       // [EXPERIMENTAL]
-        int32_t kv_region_pool;        // the ATTENDANCE POOL (`--kv-attendance-pool`, alias
-                                       // `--kv-region-pool`): 0 = off (default), non-zero = on.  The
-                                       // attention KV becomes an authoritative pinned host MIRROR plus a
-                                       // compact device pool of indexer pages the sparse QSA decode resolves
-                                       // through.  Only a qwen4exp trunk cache can take it, and it is the
-                                       // alternative to the resident window, never a layer on top of it.  The
-                                       // pool's SIZE is derived from the model and is not a knob [EXPERIMENTAL]
-        int32_t kv_resident_cells;     // `--kv-window`: the RESIDENT WINDOW, the newest N CELLS of the
-                                       // attention KV that stay in VRAM with the older ones spilled to pinned
-                                       // host RAM (lossless; a model-agnostic placement).  -1 = auto (`--fit`
-                                       // sizes it), 0 = off (default), N = N cells.  The legacy env var
-                                       // `LLAMA_KV_RESIDENT_CELLS` is honoured as this option's deprecated alias
                                        // [EXPERIMENTAL]
     };
 

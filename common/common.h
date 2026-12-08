@@ -718,25 +718,12 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
-    // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
-    // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
-    // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
-    // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
-    // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
-    int32_t kv_region_pool = 0;
-
-    // `--kv-window`: the RESIDENT WINDOW (block 15 Goal A) -- how much of the attention KV stays in VRAM, in
-    // CELLS.  -1 = `auto` (`--fit` sizes it; without `--fit` the cache declines and says so), 0 = off (fully
-    // resident), N = the newest N cells.  Model-agnostic and LOSSLESS: the older cells live in pinned system
-    // RAM inside the same VA reservation, and every read of one goes over the PCIe link.  Not the same thing
-    // as the pool (which keeps a device CACHE of a host-authoritative copy) and not the draft window (which
-    // TRUNCATES the drafter's cache).  The legacy env var `LLAMA_KV_RESIDENT_CELLS` is still honoured as the
-    // option's deprecated alias.
-    int32_t kv_resident_cells = 0;
-
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+
+    bool   kv_stream               = false; // KV streaming [EXPERIMENTAL]: keep the context in host memory, kv_resident_size of it on the GPU
+    size_t kv_resident_size        = 0;     // device bytes for resident K/V pages
+    size_t kv_resident_size_decode = 0;     // device bytes for resident K/V pages between prefills, 0 = kv_resident_size
 
     // block 07 (r290): the verify band's WMMA iu8 floor in columns -- the first verify width that takes the
     // tensor-core family instead of the K-split mmvq kernel (0 = off, the default; -1 = `auto`, the measured

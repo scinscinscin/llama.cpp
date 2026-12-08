@@ -3768,13 +3768,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
-    // the MoE cache is only used by the target context
+    // the MoE cache and KV streaming are only used by the target context
     result.moe_cache_size = 0;
-
-    // the ATTENDANCE POOL is the trunk cache's placement (its decode read is the sparse QSA arm); a draft
-    // context reads densely, so it never takes one -- and its layers are nextn/indexer geometry, which the
-    // cache's own eligibility check would decline anyway
-    result.kv_region_pool = 0;
+    result.kv_stream      = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3842,6 +3838,8 @@ common_speculative_init_result::common_speculative_init_result(
     if (spec_mtp) {
         cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
         cparams.mtp_draft_vocab = params.speculative.draft.mtp_vocab;
+        // the first draft step also decodes the rows the last verify kept: one token per slot more than a verify
+        cparams.n_tokens_decode += std::max(params.n_parallel, 1);
 
         // LLAMA_MTP_DRAFT_OP_OFFLOAD=0: keep the draft context's host-resident ops (e.g. the MTP
         // layer's experts under -otd exps=CPU) on the host instead of offloading them to the device

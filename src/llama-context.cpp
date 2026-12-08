@@ -12,6 +12,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-stream.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
 #include "llama-kv-cache-iswa.h"
@@ -22,7 +23,6 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
-#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -887,14 +887,16 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size; // upstream MoE cache (dormant unless --moe-cache-mib)
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.drop_compute_buffers = params.drop_compute_buffers;
-    // --- the delivery's KV-placement options (block 15; all three DEFAULT OFF since r247) ---
+
+    cparams.kv_resident_size = params.kv_resident_size;
+    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
+    cparams.n_tokens_decode         = std::min(params.n_tokens_decode > 0 ? params.n_tokens_decode : 4u, cparams.n_ubatch);
+
+    if (cparams.kv_resident_size > 0 && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+        throw std::runtime_error("KV streaming requires Flash Attention to be enabled explicitly");
+    }
+    // --- the delivery's KV-placement option (block 15; DEFAULT OFF since r247) ---
     cparams.spec_draft_kv_window = params.spec_draft_kv_window;
-    cparams.kv_region_pool       = params.kv_region_pool;
-    cparams.kv_resident_cells    = params.kv_resident_cells;
-    // hand the resident-window REQUEST to the library before any cache exists (a library consumer sets it
-    // through `llama_context_params`; `common_params_fit` sets the same thing, and its own decision arrives
-    // through `llama_kv_region_set_resident_cells`).
-    llama_kv_region_set_window_request(params.kv_resident_cells);
 
     // resolved after flash attention, see resolve_fused_ops()
     //
@@ -1096,8 +1098,6 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
-            /*.kv_pool   =*/ cparams.ctx_other == nullptr,
-            /*.kv_pool_cells =*/ cparams.kv_region_pool,
         };
         // the graph builders that choose between quantized-aware attention arms need the same
         // types the memory module was given (see qwen4exp_qsa_sparse)
@@ -1173,6 +1173,27 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        // KV streaming: page moves are queued on the stream of the backend that computes the graphs
+        if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
+            for (auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
+                    kv_stream->set_backend(backend.get(), model.hparams.n_head());
+                }
+            }
+            if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
+                LLAMA_LOG_WARN("%s: the decode KV budget (%zu MiB) is smaller than the prefill budget (%zu MiB): decode has "
+                        "the smaller compute buffers, so this only keeps fewer pages resident between prefills\n", __func__,
+                        cparams.kv_resident_size_decode/(1024*1024), cparams.kv_resident_size/(1024*1024));
+            }
+        } else if (cparams.kv_resident_size > 0 && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            throw std::runtime_error("KV streaming is not supported by this model's memory");
+        }
+
+        if (cparams.kv_resident_size_decode > 0 && params.ctx_other) {
+            phase_leader = params.ctx_other;
+            phase_leader->phase_followers.push_back(this);
         }
 
         // wip/slab-ring-region (issue #164): auto-size the transport region (per GPU).  It only has to keep the
@@ -1335,6 +1356,11 @@ llama_context::~llama_context() {
     state_pipe_evs.clear();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (phase_leader) {
+        auto & f = phase_leader->phase_followers;
+        f.erase(std::remove(f.begin(), f.end(), this), f.end());
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1639,10 +1665,40 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
-void llama_context::sched_reserve() {
+bool llama_context::switch_phase(bool decode, uint32_t n_tokens_next) {
+    if (decode == phase_decode) {
+        return true;
+    }
+    synchronize();
+    const bool streams = memory && memory->get_kv_stream();
+    if (decode) {
+        // the followers' compute buffers shrink first, then ours, then the pool grows into what they freed
+        for (llama_context * f : phase_followers) {
+            f->switch_phase(true, n_tokens_next);
+        }
+    } else if (streams) {
+        // the pool shrinks before the prefill buffers come back (a follower grows its own on its next prefill)
+        if (!memory->resize_kv_stream(cparams.kv_resident_size, false)) {
+            // without a pool the graphs cannot be reserved: the batch that retries the pool reserves them
+            phase_decode       = decode;
+            sched_need_reserve = true;
+            return false;
+        }
+    }
+    phase_decode       = decode;
+    sched_need_reserve = true;
+    sched_reserve(true);
+    if (decode && streams) {
+        return memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_next);
+    }
+    return true;
+}
+
+void llama_context::sched_reserve(bool quiet) {
     if (!sched_need_reserve) {
         return;
     }
+    const ggml_log_level log_level = quiet ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
 
     // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
     // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
@@ -1650,7 +1706,7 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
-    LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+    llama_log_internal(log_level, "%s: reserving ...\n", __func__);
 
     synchronize();
 
@@ -1718,6 +1774,27 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs_l);
 
     resolve_fused_ops(mctx.get(), n_seqs);
+
+    // between prefills (kv_resident_size_decode): buffers for decode batches only; decode() switches back to the
+    // prefill buffers before a larger batch
+    if (phase_decode) {
+        const uint32_t n_tokens_dec = std::min(n_tokens, cparams.n_tokens_decode);
+        if (!graph_reserve(n_tokens_dec, n_seqs, n_tokens_dec, mctx.get(),
+                model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr, packed_kq_mask, /*reserve_injection=*/false)) {
+            throw std::runtime_error("failed to allocate compute decode buffers");
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (!model.no_alloc()) {
+                backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            }
+            if (backend_buf_exp_size[i] > 1) {
+                llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB (decode)\n", __func__,
+                        ggml_backend_buft_name(backend_buft[i]), backend_buf_exp_size[i] / 1024.0 / 1024.0);
+            }
+        }
+        llama_log_internal(log_level, "%s: reserve took %.2f ms\n", __func__, (ggml_time_us() - t_start_us_l)/1000.0);
+        return;
+    }
 
     // reserve worst-case graph
     int n_splits_pp        = -1;
@@ -1827,7 +1904,7 @@ void llama_context::sched_reserve() {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
         }
         if (backend_buf_exp_size[i] > 1) {
-            LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+            llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                     ggml_backend_buft_name(buft),
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
@@ -1859,7 +1936,7 @@ void llama_context::sched_reserve() {
             return diff ? format("%d / %d", v_pp, v_tg) : format("%d", v_pp);
         };
 
-        LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
+        llama_log_internal(log_level, "%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
                 __func__,
                 diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
                 val(n_nodes_pp, n_nodes_tg).c_str(),
@@ -1870,7 +1947,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_end_us = ggml_time_us();
 
-    LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
+    llama_log_internal(log_level, "%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us_l)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
@@ -3575,6 +3652,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         kq_mask_multiseq_seen = true;
         sched_need_reserve = true;
         LLAMA_LOG_INFO("%s: a batch of several sequences the derived kq mask cannot serve - re-reserving with the packed kq mask\n", __func__);
+    }
+
+    // kv_resident_size_decode: decode batches run with decode-sized compute buffers and a larger KV stream pool. The
+    // memory is traded in the order that never needs both: the pool shrinks before the prefill buffers come back, and
+    // grows after the compute buffers shrank.
+    // The first switch waits for a prefill (or a restored state): small batches before one (a warmup) may run before a
+    // draft context has allocated its buffers, which the decode pool would take.
+    if (cparams.kv_resident_size_decode > 0) {
+        const bool decode_batch = n_tokens_all <= cparams.n_tokens_decode;
+        phase_seen_prefill = phase_seen_prefill || !decode_batch;
+        const llama_kv_stream * kv_stream = memory->get_kv_stream();
+        bool has_pool = true;
+        if (decode_batch != phase_decode && phase_seen_prefill) {
+            has_pool = switch_phase(decode_batch, n_tokens_all);
+        } else if ((kv_stream && !kv_stream->has_pool()) || (phase_decode && memory->kv_stream_needs_resize(n_tokens_all))) {
+            // a pool that could not be allocated earlier, or a context that outgrew the decode slots (split the same
+            // budget again): allocate the phase's pool, and rebuild the graphs, whose views point into the old one
+            synchronize();
+            has_pool = phase_decode ? memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_all)
+                                    : memory->resize_kv_stream(cparams.kv_resident_size, false);
+            for (auto & res : gf_res_prev) {
+                if (res) {
+                    res->reset();
+                }
+            }
+            gf_res_prev_active = nullptr;
+        }
+        if (!has_pool) {
+            // the budget does not fit (logged): nothing of this batch ran, and the cache keeps its pages in host memory
+            return -2;
+        }
     }
 
     sched_reserve();
@@ -6422,6 +6530,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
 
+    // a restored context counts as a prefill for the phase switches (kv_resident_size_decode)
+    phase_seen_prefill = true;
+
     return io.n_bytes();
 }
 
@@ -6436,6 +6547,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        phase_seen_prefill = true;
     }
 
     return io.n_bytes();
@@ -6846,6 +6961,9 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_resident_size            =*/ 0,
+        /*.kv_resident_size_decode     =*/ 0,
+        /*.n_tokens_decode             =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -6860,8 +6978,6 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.spec_draft_kv_window        =*/ 0,
-        /*.kv_region_pool              =*/ 0,
-        /*.kv_resident_cells           =*/ 0,
     };
 
     return result;
@@ -6955,15 +7071,19 @@ llama_context * llama_init_from_model(
         }
     }
 
-    // Every model requires the same K and V cache types (rdna-boosts, 2026-09-11).  Upstream enforces
-    // this for MLA and DeepSeek4 only; here it is general: every mixed pair measured 1.7-3.6x slower
-    // than the same-type equivalent and never smaller, and the attention path - including the
-    // split/flash-attention one - assumes type_k == type_v, so a mixed configuration is rejected
-    // rather than accepted as a slow-but-valid one.  Both types default to f16, so only an explicit
-    // --cache-type-k (or --cache-type-v) can trigger this.
-    if (params.type_k != params.type_v) {
-        LLAMA_LOG_ERROR("%s: models require the same K and V cache types, got K=%s and V=%s; "
-                "set --cache-type-v to match --cache-type-k (both default to f16)\n",
+    // The attention path assumes type_k == type_v for the DENSE (non-paged) configuration: every mixed
+    // pair measured 1.7-3.6x slower than the same-type equivalent and never smaller, so a mixed pair on
+    // a dense-only model is rejected rather than accepted as a slow-but-valid one (rdna-boosts, 2026-09-11).
+    //
+    // This is enforced for MLA and DeepSeek4, whose dense attention cannot read a mixed pair at all, and
+    // it is the upstream rule.  It is NOT enforced generally: the rdna4 KV-streaming (paged) decode/prefill
+    // path is built for a mixed pair by design (q8_0 K / q4_0 V -- K is re-read every decode step so it
+    // keeps the higher precision, V is read once per attention so it is quantized harder to cut the
+    // resident bytes), and its draft (MTP) context inherits the same mixed types while running the dense
+    // path (slow-but-valid there).  Both types default to f16, so only an explicit --cache-type-k (or
+    // --cache-type-v) can ever produce a mixed pair.
+    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4) && params.type_k != params.type_v) {
+        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n",
                 __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
     }
@@ -7660,22 +7780,6 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
-}
-
-void llama_context::kv_pool_bytes(size_t & vram, size_t & ram) const {
-    vram = 0;
-    ram  = 0;
-    if (memory) {
-        memory->kv_pool_bytes(vram, ram);
-    }
-}
-
-void llama_get_kv_pool_bytes(const struct llama_context * ctx, size_t * vram, size_t * ram) {
-    size_t v = 0;
-    size_t r = 0;
-    ctx->kv_pool_bytes(v, r);
-    if (vram != nullptr) { *vram = v; }
-    if (ram  != nullptr) { *ram  = r; }
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

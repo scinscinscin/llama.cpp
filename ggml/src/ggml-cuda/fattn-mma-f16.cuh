@@ -1271,7 +1271,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi stage loading");
         constexpr bool use_cp_async = true;
         cp_async_wait_all();
-        __syncthreads();
+        ggml_cuda_syncthreads_lds();
         flash_attn_ext_f16_load_tile<type_V, stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
             (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, indices,
              kv_native.V, kv_native.stride_V, 0, kv_native.type_V, kv_native.V_stage, kv_native.n_stage);
@@ -1651,7 +1651,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         // Preload K tile for next iteration:
         constexpr bool use_cp_async = true;
         cp_async_wait_all();
-        __syncthreads();
+        ggml_cuda_syncthreads_lds();
         if (!last_iter) {
             if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
@@ -1943,6 +1943,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float  * const __restrict__ sinks_f,
         float2       * const __restrict__ dstk,
         float2       * const __restrict__ dstk_fixup,
+        float        * const __restrict__ lsek,
         const float scale,
         const float slope,
         const float logit_softcap,
@@ -2395,6 +2396,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int tile_stride = nbatch_combine + 4;
     static_assert((DVp/2) % nbatch_combine == 0, "bad nbatch_combine");
 
+    // Per-row log-sum-exp of a whole tile (blocks that only cover part of a tile leave it to the fixup kernels).
+    auto write_lse = [&](const int jc, const float2 KQ_mr) {
+        const int j = jc / ncols2;
+        const int c = jc % ncols2;
+        if ((ncols1 > 1 && jt*ncols1 + j >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c >= gqa_ratio)) {
+            return;
+        }
+        lsek[(jt*ncols1 + j)*ne02 + c] = KQ_mr.x + logf(KQ_mr.y);
+    };
+
     if constexpr (cols_per_warp == 8) {
         const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ::J)) / T_C_VKQ::J; // jc combine write meta offset
         const int jc_cwm = threadIdx.y*(2*T_C_VKQ::J) + 2*T_C_VKQ::get_j(-1) + jc_cwmo; // jc combine write meta
@@ -2413,6 +2424,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
         if (np == 1) {
             // No combination is needed, the meta data can be directly written from registers to VRAM.
+            if (!needs_fixup && !is_fixup && lsek && threadIdx.x < T_B_KQ::I) {
+                write_lse(jc_cwm, KQ_cmr);
+            }
             if (needs_fixup && threadIdx.x < T_B_KQ::I) {
                 float2 * dstk_fixup_meta = dstk_fixup + (blockIdx.x*gridDim.y + blockIdx.y)*ncols;
                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
@@ -2451,6 +2465,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
         if (np == 1) {
             // No combination is needed, the meta data can be directly written from registers to VRAM.
+            if (!needs_fixup && !is_fixup && lsek && thread_should_write) {
+                write_lse(jc_cwm, KQ_cmr);
+            }
             if (needs_fixup && thread_should_write) {
                 float2 * dstk_fixup_meta = dstk_fixup + (blockIdx.x*gridDim.y + blockIdx.y)*ncols;
                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
@@ -2530,6 +2547,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
             // Combined KQ max + rowsum.
             static_assert(cols_per_warp <= warp_size);
+            if (!needs_fixup && !is_fixup && lsek && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
+                write_lse((threadIdx.y/np)*cols_per_warp + threadIdx.x, make_float2(KQ_cmn, KQ_crs));
+            }
             if (needs_fixup && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
                 float2 * dstk_fixup_meta = dstk_fixup + (blockIdx.x*gridDim.y + blockIdx.y)*ncols;
                 dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
@@ -2693,7 +2713,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks, sinks_f, dstk, dstk_fixup,
+    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks, sinks_f, dstk, dstk_fixup, lsek,
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
         jt, kb0_start, kb0_stop);
@@ -2752,7 +2772,8 @@ static __global__ void flash_attn_ext_f16(
         // the launcher merges KV chunks.  nullptr = the shipping behaviour, bit-identical.  `kv_start`
         // is the first KV row of the launched extent in the whole op's cell space (0 unless chunked).
         float2 * __restrict__ kv_partial_meta_ptr, const int kv_start,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        float      * __restrict__ lse) {
     GGML_UNUSED(bias); // biased ops are never dispatched to the mma kernel
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
@@ -2867,6 +2888,7 @@ static __global__ void flash_attn_ext_f16(
             const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
                 mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
             float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
+            float        * lsek   = lse ? lse + (sequence*ne01.z*ne02 + zt_Q) : nullptr;
 
             const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
             // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
@@ -2900,14 +2922,14 @@ static __global__ void flash_attn_ext_f16(
                 constexpr bool needs_fixup = true;
                 constexpr bool is_fixup    = false;
                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
-                    (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                    (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, lsek, scale, slope, logit_softcap,
                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa,
                      kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
             } else {
                 constexpr bool needs_fixup = false;
                 constexpr bool is_fixup    = true;
                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
-                    (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                    (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, lsek, scale, slope, logit_softcap,
                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa,
                      kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
             }
@@ -2942,6 +2964,7 @@ static __global__ void flash_attn_ext_f16(
         const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
             mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
+        float        * lsek   = lse ? lse + (sequence*ne01.z*ne02 + zt_Q) : nullptr;
         // wip/fa-stage-chunking: this tile's rows of the element-major partial meta buffer.  The
         // per-sequence/per-head base is folded in here because process_tile has no `sequence`/`zt_Q`
         // (its dstk is pre-rebased the same way).
@@ -2984,13 +3007,13 @@ static __global__ void flash_attn_ext_f16(
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
-                (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, lsek, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
                  meta_kv, kv_start);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
-                (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, lsek, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
                  meta_kv, kv_start);
         }
@@ -3024,6 +3047,7 @@ static __global__ void flash_attn_ext_f16(
     const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
         mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
+    float        * lsek   = lse ? lse + (sequence*ne01.z*ne02 + zt_Q) : nullptr;
     // wip/fa-stage-chunking: this tile's rows of the element-major partial meta buffer (see above).
     float2 * const meta_kv = kv_partial_meta != nullptr ?
         kv_partial_meta + int64_t(sequence*ne01.z*ne02) + zt_Q : nullptr;
@@ -3061,12 +3085,12 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
-        (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+        (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, lsek, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
          meta_kv, kv_start);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, kq_blocks_ptr,
-        max_bias, m0, m1, n_head_log2, logit_softcap,
+        max_bias, m0, m1, n_head_log2, logit_softcap, lse,
         ne00, ne01, ne02, ne03,
               s01,  s02,  s03,
         ne10, ne11, ne12, ne13,

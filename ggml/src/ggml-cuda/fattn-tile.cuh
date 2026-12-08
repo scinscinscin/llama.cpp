@@ -1139,7 +1139,9 @@ static __global__ void flash_attn_tile(
                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
                             float2 *, const int,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        float      * __restrict__ lse) {
+    GGML_UNUSED(lse); // the per-row log-sum-exp is written by the MMA kernel only
 #ifdef FLASH_ATTN_AVAILABLE
     // The typed instance's own element types (D104): upstream's `ggml_cuda_fattn_kv_dtype` is F16-only,
     // so the delivery's wider type set maps here instead -- BF16 keeps packed BF16 registers (T-32),

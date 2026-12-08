@@ -31,8 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                     bool   kv_pool,
-                     int32_t kv_pool_cells) :
+                     size_t   attn_stream_resident_size,
+                     size_t   attn_stream_resident_size_decode) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -56,8 +56,9 @@ llama_memory_hybrid::llama_memory_hybrid(
         /* name_tag   */ "",
         /* is_indexer */ false,
         /* v_enabled  */ true,
-        /* kv_pool    */ kv_pool,
-        /* kv_pool_cells */ kv_pool_cells
+        /* swa_ring   */ false,
+        /* stream_resident_size        */ attn_stream_resident_size,
+        /* stream_resident_size_decode */ attn_stream_resident_size_decode
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -73,6 +74,18 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
     )) {}
+
+llama_kv_stream * llama_memory_hybrid::get_kv_stream() {
+    return mem_attn->get_kv_stream();
+}
+
+bool llama_memory_hybrid::resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) {
+    return mem_attn->resize_kv_stream(resident_size, decode, n_tokens);
+}
+
+bool llama_memory_hybrid::kv_stream_needs_resize(uint32_t n_tokens) const {
+    return mem_attn->kv_stream_needs_resize(n_tokens);
+}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -197,10 +210,6 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
-void llama_memory_hybrid::kv_pool_bytes(size_t & vram, size_t & ram) const {
-    mem_attn->kv_pool_bytes(vram, ram);
-}
-
 uint32_t llama_memory_hybrid::graph_extra_entries() const {
     // only the attention cache rotates; the recurrent memory has no K/V rotation
     return mem_attn->graph_extra_entries();
@@ -286,11 +295,6 @@ bool llama_memory_hybrid_context::apply() {
 
 llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
-}
-
-bool llama_memory_hybrid_context::kv_stage_active() const {
-    const llama_kv_cache_context * attn = get_attn();
-    return attn != nullptr && attn->kv_stage_active();
 }
 
 const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {

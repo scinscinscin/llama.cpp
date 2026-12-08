@@ -13,7 +13,7 @@
 
 // Can the sigmoid -> MUL -> ADD chain (`sig`, `mul`, `add`) run as one launch?  In-place destinations are allowed
 // where the allocator picks them (the ADD may BE x or y), but never over the gate and never partially.
-static inline static bool ggml_cuda_sigmoid_mul_add_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+static inline bool ggml_cuda_sigmoid_mul_add_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
     return a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0;
